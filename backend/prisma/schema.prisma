@@ -1,0 +1,1392 @@
+// =============================================================================
+// {{COMPANY_NAME}} — Moving & Packing Management System
+// PostgreSQL schema (Prisma). Money = NUMERIC(14,2) in ETB. Time = timestamptz (UTC).
+// Business timezone = Africa/Addis_Ababa (presentation only).
+// Raw SQL that Prisma cannot express (CHECK/EXCLUDE constraints, views, partitions,
+// sequences) lives in prisma/sql/*.sql and is applied as part of the migration.
+// =============================================================================
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [pgcrypto, btree_gist, pg_trgm]
+}
+
+// ----------------------------------------------------------------------------
+// ENUMS
+// ----------------------------------------------------------------------------
+
+enum RoleCode {
+  ADMIN
+  SUPERVISOR
+  DRIVER
+  PACKER
+  ACCOUNTANT // optional finance-only role (no GPS, no settings)
+  DISPATCHER // optional booking/scheduling role (no finance)
+}
+
+enum AccountStatus {
+  ACTIVE
+  DEACTIVATED
+  LOCKED
+}
+
+enum EmploymentType {
+  PERMANENT
+  CONTRACT
+  CASUAL // day laborer: no login, paid per job via LABOR expense
+}
+
+enum CustomerType {
+  RESIDENTIAL
+  OFFICE
+}
+
+enum LeadSource {
+  PHONE_CALL
+  WALK_IN
+  REFERRAL
+  REPEAT_CUSTOMER
+  TELEGRAM
+  FACEBOOK
+  TIKTOK
+  INSTAGRAM
+  WEBSITE
+  BROKER
+  OTHER
+}
+
+enum SurveyType {
+  ON_SITE
+  VIRTUAL // photos/video call
+  NONE
+}
+
+enum QuoteStatus {
+  DRAFT
+  SENT
+  ACCEPTED
+  REJECTED
+  EXPIRED
+  SUPERSEDED
+}
+
+enum AppointmentStatus {
+  PENDING
+  CONFIRMED
+  RESCHEDULED
+  CANCELLED
+  CONVERTED_TO_JOB
+  COMPLETED
+}
+
+enum JobStatus {
+  BOOKED
+  CONFIRMED
+  ASSIGNED
+  TEAM_EN_ROUTE
+  ARRIVED_AT_PICKUP
+  PACKING
+  LOADING
+  IN_TRANSIT
+  ARRIVED_AT_DESTINATION
+  UNLOADING
+  PENDING_APPROVAL // completion submitted by driver/supervisor, awaiting approval (configurable)
+  COMPLETED
+  CANCELLED
+}
+
+enum PinSource {
+  MAP_PIN
+  SEARCH_RESULT
+  DEVICE_GPS
+}
+
+enum CompletionReviewStatus {
+  PENDING
+  CONFIRMED
+  REJECTED
+}
+
+enum AssignmentRole {
+  SUPERVISOR
+  DRIVER
+  PACKER
+  LABORER
+  HELPER
+}
+
+enum AssignmentStatus {
+  ASSIGNED
+  CONFIRMED // employee acknowledged
+  DECLINED
+  CHECKED_IN
+  CHECKED_OUT
+  REMOVED
+}
+
+enum PaymentType {
+  ADVANCE
+  PARTIAL
+  FINAL
+  REFUND // amount stored positive, sign applied in reports
+}
+
+enum PaymentMethod {
+  CASH
+  TELEBIRR
+  CBE_BIRR
+  BANK_TRANSFER
+  CHEQUE
+  M_PESA
+  OTHER
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  VOIDED // reversal record exists
+}
+
+enum ExpenseScope {
+  DAILY // operational, usually per job, dated to the day
+  MONTHLY // overhead, attributed to a month
+}
+
+enum ExpenseKind {
+  OPERATIONAL
+  BONUS // must have employeeId
+  WAGE // casual labor day wage, must have employeeId
+  FUEL // must have fuel_logs detail
+  MAINTENANCE
+  MATERIALS_PURCHASE
+  RENT
+  DONATION
+  DAMAGE_SETTLEMENT
+  TAX_FEE
+  OTHER
+}
+
+enum SalaryStatus {
+  UNPAID
+  PARTIALLY_PAID
+  PAID
+}
+
+enum VehicleStatus {
+  AVAILABLE
+  ASSIGNED
+  ON_JOB
+  UNDER_MAINTENANCE
+  INACTIVE
+}
+
+enum VehicleType {
+  PICKUP
+  ISUZU_NPR // small truck
+  ISUZU_FSR // medium truck
+  TRAILER
+  VAN
+  OTHER
+}
+
+enum VehicleDocumentType {
+  INSURANCE
+  ANNUAL_INSPECTION // "Bolo"
+  ROAD_FUND
+  REGISTRATION
+  BUSINESS_LICENSE
+  OTHER
+}
+
+enum GpsSource {
+  PHONE
+  DEVICE
+}
+
+enum GpsSignalState {
+  LIVE // fresh fix within threshold
+  STALE // last known location only
+  OFFLINE // device/phone not reporting
+  NO_FIX // reporting but no valid fix
+}
+
+enum TrackingSessionStatus {
+  ACTIVE
+  PAUSED
+  ENDED
+}
+
+enum GpsAlertType {
+  SPEEDING
+  IDLE_TOO_LONG
+  GEOFENCE_ENTER
+  GEOFENCE_EXIT
+  ROUTE_DEVIATION
+  AFTER_HOURS_MOVEMENT
+  SIGNAL_LOST
+  LOW_BATTERY
+  PERMISSION_REVOKED
+}
+
+enum NotificationType {
+  APPOINTMENT_CREATED
+  APPOINTMENT_UPCOMING
+  APPOINTMENT_RESCHEDULED
+  JOB_ASSIGNED
+  JOB_STARTED
+  ARRIVED_AT_PICKUP
+  JOB_COMPLETED
+  JOB_COMPLETION_PENDING
+  EXPENSE_SUBMITTED
+  EXPENSE_APPROVED
+  EXPENSE_REJECTED
+  GPS_UNAVAILABLE
+  DOCUMENT_EXPIRING
+  MAINTENANCE_DUE
+  LOW_STOCK
+  PAYMENT_OVERDUE
+  DAMAGE_REPORTED
+  DAILY_SUMMARY
+}
+
+enum AttachmentKind {
+  BEFORE_PHOTO
+  AFTER_PHOTO
+  DAMAGE_PHOTO
+  CUSTOMER_SIGNATURE
+  RECEIPT
+  INVENTORY_PHOTO
+  OTHER
+}
+
+enum StockMovementType {
+  PURCHASE_IN
+  JOB_CONSUMPTION
+  RETURN_FROM_JOB
+  ADJUSTMENT
+  WRITE_OFF
+}
+
+enum ClaimStatus {
+  REPORTED
+  UNDER_REVIEW
+  ACCEPTED
+  REJECTED
+  SETTLED
+}
+
+enum PeriodStatus {
+  OPEN
+  CLOSED
+}
+
+enum CashAdvanceStatus {
+  ISSUED
+  PARTIALLY_SETTLED
+  SETTLED
+}
+
+// ----------------------------------------------------------------------------
+// IDENTITY & ACCESS
+// ----------------------------------------------------------------------------
+
+model Role {
+  id          String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code        RoleCode         @unique
+  name        String
+  description String?
+  permissions RolePermission[]
+  users       User[]
+  createdAt   DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("roles")
+}
+
+/// Permission codes look like "finance.reports.read", "gps.live.read", "jobs.assign".
+model Permission {
+  id          String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code        String           @unique
+  description String?
+  roles       RolePermission[]
+  userGrants  UserPermission[]
+
+  @@map("permissions")
+}
+
+model RolePermission {
+  roleId       String     @map("role_id") @db.Uuid
+  permissionId String     @map("permission_id") @db.Uuid
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+/// Explicit per-user grants, e.g. a trusted supervisor allowed "finance.reports.read".
+model UserPermission {
+  userId       String     @map("user_id") @db.Uuid
+  permissionId String     @map("permission_id") @db.Uuid
+  grantedById  String     @map("granted_by_id") @db.Uuid
+  grantedAt    DateTime   @default(now()) @map("granted_at") @db.Timestamptz(6)
+  expiresAt    DateTime?  @map("expires_at") @db.Timestamptz(6)
+  user         User       @relation("UserGrants", fields: [userId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([userId, permissionId])
+  @@map("user_permissions")
+}
+
+model User {
+  id                 String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  username           String           @unique
+  phone              String?          @unique
+  passwordHash       String           @map("password_hash")
+  mustChangePassword Boolean          @default(true) @map("must_change_password")
+  status             AccountStatus    @default(ACTIVE)
+  roleId             String           @map("role_id") @db.Uuid
+  role               Role             @relation(fields: [roleId], references: [id])
+  employee           Employee?
+  preferredLocale    String           @default("am") @map("preferred_locale") // am | en
+  preferredCalendar  String           @default("ethiopian") @map("preferred_calendar") // ethiopian | gregorian
+  failedLoginCount   Int              @default(0) @map("failed_login_count")
+  lockedUntil        DateTime?        @map("locked_until") @db.Timestamptz(6)
+  lastLoginAt        DateTime?        @map("last_login_at") @db.Timestamptz(6)
+  grants             UserPermission[] @relation("UserGrants")
+  refreshTokens      RefreshToken[]
+  deviceTokens       DeviceToken[]
+  notifications      Notification[]
+  createdAt          DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt          DateTime?        @map("deleted_at") @db.Timestamptz(6)
+
+  @@map("users")
+}
+
+/// Refresh tokens are stored hashed. Rotation: each use revokes the old token and
+/// issues a new one in the same family. Reuse of a revoked token revokes the whole family.
+model RefreshToken {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId     String    @map("user_id") @db.Uuid
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  familyId   String    @map("family_id") @db.Uuid
+  tokenHash  String    @unique @map("token_hash")
+  deviceId   String?   @map("device_id")
+  userAgent  String?   @map("user_agent")
+  ip         String?
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz(6)
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz(6)
+  replacedBy String?   @map("replaced_by") @db.Uuid
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([userId])
+  @@index([familyId])
+  @@map("refresh_tokens")
+}
+
+/// Push tokens (FCM in the future). Kept backend-agnostic.
+model DeviceToken {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider  String   @default("fcm")
+  token     String   @unique
+  platform  String   @default("android")
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("device_tokens")
+}
+
+// ----------------------------------------------------------------------------
+// PEOPLE
+// ----------------------------------------------------------------------------
+
+model Employee {
+  id                    String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code                  String             @unique @default(dbgenerated()) // EMP-0001 (DB sequence, sql/001)
+  userId                String?            @unique @map("user_id") @db.Uuid
+  user                  User?              @relation(fields: [userId], references: [id])
+  fullName              String             @map("full_name")
+  phone                 String
+  primaryRole           AssignmentRole     @map("primary_role")
+  employmentType        EmploymentType     @default(PERMANENT) @map("employment_type")
+  employmentStartDate   DateTime?          @map("employment_start_date") @db.Date
+  employmentEndDate     DateTime?          @map("employment_end_date") @db.Date
+  /// Admin-only field. API strips it for every caller without "salaries.read".
+  monthlySalary         Decimal?           @map("monthly_salary") @db.Decimal(14, 2)
+  dailyWageRate         Decimal?           @map("daily_wage_rate") @db.Decimal(14, 2)
+  nationalId            String?            @map("national_id") // Fayda ID (optional)
+  driverLicenseNumber   String?            @map("driver_license_number")
+  driverLicenseExpiry   DateTime?          @map("driver_license_expiry") @db.Date
+  emergencyContactName  String?            @map("emergency_contact_name")
+  emergencyContactPhone String?            @map("emergency_contact_phone")
+  isActive              Boolean            @default(true) @map("is_active")
+  assignments           JobAssignment[]
+  vehicleAssignments    VehicleAssignment[]
+  salaryRecords         SalaryRecord[]
+  expenses              Expense[]          @relation("ExpenseEmployee")
+  cashAdvances          CashAdvance[]
+  createdAt             DateTime           @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt             DateTime           @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt             DateTime?          @map("deleted_at") @db.Timestamptz(6)
+
+  @@index([fullName(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@map("employees")
+}
+
+model Customer {
+  id               String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code             String        @unique @default(dbgenerated()) // CUS-000001 (DB sequence)
+  fullName         String        @map("full_name") // person or company name
+  contactPerson    String?       @map("contact_person") // for OFFICE customers
+  primaryPhone     String        @map("primary_phone") // E.164: +2519XXXXXXXX
+  alternativePhone String?       @map("alternative_phone")
+  email            String?
+  customerType     CustomerType  @map("customer_type")
+  tinNumber        String?       @map("tin_number") // required for VAT invoices to businesses
+  leadSource       LeadSource    @default(PHONE_CALL) @map("lead_source")
+  referredById     String?       @map("referred_by_id") @db.Uuid
+  notes            String?
+  isBlacklisted    Boolean       @default(false) @map("is_blacklisted")
+  appointments     Appointment[]
+  jobs             MovingJob[]
+  quotes           Quote[]
+  payments         Payment[]
+  invoices         Invoice[]
+  createdAt        DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt        DateTime?     @map("deleted_at") @db.Timestamptz(6)
+
+  @@index([primaryPhone])
+  @@index([fullName(ops: raw("gin_trgm_ops"))], type: Gin)
+  @@map("customers")
+}
+
+/// Reusable named places (customer's home, office, warehouse). Coordinates optional
+/// until confirmed with a map pin.
+model Location {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  label       String? // "Home", "Head Office"
+  addressText String   @map("address_text") // "Bole, Woreda 03, near Edna Mall"
+  subCity     String?  @map("sub_city") // Addis Ababa sub-city
+  woreda      String?
+  city        String   @default("Addis Ababa")
+  floor       Int? // 0 = ground
+  hasElevator Boolean  @default(false) @map("has_elevator")
+  latitude    Decimal? @db.Decimal(9, 6)
+  longitude   Decimal? @db.Decimal(9, 6)
+  landmark    String?  // "behind Edna Mall, blue gate"
+  pinSource   PinSource? @map("pin_source")
+  pinAccuracyM Decimal? @map("pin_accuracy_m") @db.Decimal(8, 2)
+  pinnedById  String?  @map("pinned_by_id") @db.Uuid
+  geofenceRadiusM Int  @default(300) @map("geofence_radius_m")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("locations")
+}
+
+// ----------------------------------------------------------------------------
+// SALES: SURVEY -> QUOTE -> APPOINTMENT -> JOB
+// ----------------------------------------------------------------------------
+
+model Quote {
+  id                 String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number             String          @unique @default(dbgenerated()) // QUO-000001
+  version            Int             @default(1)
+  customerId         String          @map("customer_id") @db.Uuid
+  customer           Customer        @relation(fields: [customerId], references: [id])
+  surveyType         SurveyType      @default(NONE) @map("survey_type")
+  surveyedById       String?         @map("surveyed_by_id") @db.Uuid
+  surveyAt           DateTime?       @map("survey_at") @db.Timestamptz(6)
+  pickupLocationId   String          @map("pickup_location_id") @db.Uuid
+  destinationLocationId String       @map("destination_location_id") @db.Uuid
+  estimatedDistanceKm Decimal?       @map("estimated_distance_km") @db.Decimal(8, 2)
+  estimatedVolumeM3  Decimal?        @map("estimated_volume_m3") @db.Decimal(8, 2)
+  recommendedVehicleType VehicleType? @map("recommended_vehicle_type")
+  recommendedCrewSize Int?           @map("recommended_crew_size")
+  subtotal           Decimal         @db.Decimal(14, 2)
+  discount           Decimal         @default(0) @db.Decimal(14, 2)
+  vatAmount          Decimal         @default(0) @map("vat_amount") @db.Decimal(14, 2)
+  total              Decimal         @db.Decimal(14, 2)
+  validUntil         DateTime        @map("valid_until") @db.Timestamptz(6)
+  status             QuoteStatus     @default(DRAFT)
+  supersedesId       String?         @map("supersedes_id") @db.Uuid
+  lines              QuoteLine[]
+  inventoryItems     InventoryItem[]
+  appointment        Appointment?
+  createdById        String          @map("created_by_id") @db.Uuid
+  createdAt          DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime        @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("quotes")
+}
+
+model QuoteLine {
+  id          String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  quoteId     String  @map("quote_id") @db.Uuid
+  quote       Quote   @relation(fields: [quoteId], references: [id], onDelete: Cascade)
+  /// TRANSPORT | LABOR | PACKING_MATERIALS | STAIRS | LONG_CARRY | ASSEMBLY | SPECIAL_ITEM | STORAGE | INSURANCE | SURCHARGE | OTHER
+  lineType    String  @map("line_type")
+  description String
+  quantity    Decimal @db.Decimal(10, 2)
+  unitPrice   Decimal @map("unit_price") @db.Decimal(14, 2)
+  amount      Decimal @db.Decimal(14, 2)
+  sortOrder   Int     @default(0) @map("sort_order")
+
+  @@map("quote_lines")
+}
+
+/// Customer goods list captured at survey; used for volume estimate, loading checklist and damage claims.
+model InventoryItem {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  quoteId     String?  @map("quote_id") @db.Uuid
+  quote       Quote?   @relation(fields: [quoteId], references: [id], onDelete: Cascade)
+  jobId       String?  @map("job_id") @db.Uuid
+  job         MovingJob? @relation(fields: [jobId], references: [id])
+  room        String? // Living room, Bedroom 1, Kitchen, Server room
+  name        String // Sofa 3-seat, Fridge, Piano, Safe, Desk
+  quantity    Int      @default(1)
+  volumeM3    Decimal? @map("volume_m3") @db.Decimal(6, 3)
+  isFragile   Boolean  @default(false) @map("is_fragile")
+  needsDisassembly Boolean @default(false) @map("needs_disassembly")
+  isSpecialHandling Boolean @default(false) @map("is_special_handling")
+  conditionNote String? @map("condition_note") // pre-existing scratches etc.
+  loadedChecked   Boolean @default(false) @map("loaded_checked")
+  deliveredChecked Boolean @default(false) @map("delivered_checked")
+
+  @@map("inventory_items")
+}
+
+model Appointment {
+  id                   String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number               String            @unique @default(dbgenerated()) // APT-000001
+  customerId           String            @map("customer_id") @db.Uuid
+  customer             Customer          @relation(fields: [customerId], references: [id])
+  quoteId              String?           @unique @map("quote_id") @db.Uuid
+  quote                Quote?            @relation(fields: [quoteId], references: [id])
+  /// THE canonical schedule. Ethiopian/Gregorian are derived. Never store a second date.
+  scheduledStart       DateTime          @map("scheduled_start") @db.Timestamptz(6)
+  scheduledEnd         DateTime          @map("scheduled_end") @db.Timestamptz(6)
+  pickupLocationId     String            @map("pickup_location_id") @db.Uuid
+  destinationLocationId String           @map("destination_location_id") @db.Uuid
+  estimatedPrice       Decimal           @map("estimated_price") @db.Decimal(14, 2)
+  plannedSupervisorId  String?           @map("planned_supervisor_id") @db.Uuid
+  plannedDriverId      String?           @map("planned_driver_id") @db.Uuid
+  plannedVehicleId     String?           @map("planned_vehicle_id") @db.Uuid
+  status               AppointmentStatus @default(PENDING)
+  cancellationReason   String?           @map("cancellation_reason")
+  rescheduleCount      Int               @default(0) @map("reschedule_count")
+  reminderSentAt       DateTime?         @map("reminder_sent_at") @db.Timestamptz(6)
+  notes                String?
+  job                  MovingJob?
+  payments             Payment[]
+  createdById          String            @map("created_by_id") @db.Uuid
+  createdAt            DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt            DateTime?         @map("deleted_at") @db.Timestamptz(6)
+
+  @@index([scheduledStart])
+  @@index([status, scheduledStart])
+  @@map("appointments")
+}
+
+model MovingJob {
+  id                    String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number                String              @unique @default(dbgenerated()) // JOB-000001 (sequence, see sql/001)
+  customerId            String              @map("customer_id") @db.Uuid
+  customer              Customer            @relation(fields: [customerId], references: [id])
+  appointmentId         String?             @unique @map("appointment_id") @db.Uuid
+  appointment           Appointment?        @relation(fields: [appointmentId], references: [id])
+  serviceType           String              @default("LOCAL_MOVE") @map("service_type") // LOCAL_MOVE | INTERCITY_MOVE | OFFICE_MOVE | PACKING_ONLY | STORAGE | LABOR_ONLY
+  scheduledStart        DateTime            @map("scheduled_start") @db.Timestamptz(6)
+  scheduledEnd          DateTime            @map("scheduled_end") @db.Timestamptz(6)
+  pickupLocationId      String              @map("pickup_location_id") @db.Uuid
+  destinationLocationId String              @map("destination_location_id") @db.Uuid
+  agreedPrice           Decimal             @map("agreed_price") @db.Decimal(14, 2)
+  /// Sum of approved price adjustments (extra stairs, extra hours). Revenue = agreed + adjustments.
+  priceAdjustmentsTotal Decimal             @default(0) @map("price_adjustments_total") @db.Decimal(14, 2)
+  vatApplicable         Boolean             @default(false) @map("vat_applicable")
+  description           String?
+  notes                 String?
+  status                JobStatus           @default(BOOKED)
+  vehicleId             String?             @map("vehicle_id") @db.Uuid
+  vehicle               Vehicle?            @relation(fields: [vehicleId], references: [id])
+  startedAt             DateTime?           @map("started_at") @db.Timestamptz(6)
+  arrivedPickupAt       DateTime?           @map("arrived_pickup_at") @db.Timestamptz(6)
+  departedPickupAt      DateTime?           @map("departed_pickup_at") @db.Timestamptz(6)
+  arrivedDestinationAt  DateTime?           @map("arrived_destination_at") @db.Timestamptz(6)
+  /// Revenue recognition instant. Drives completed-works colour and P&L month.
+  completedAt           DateTime?           @map("completed_at") @db.Timestamptz(6)
+  completedById         String?             @map("completed_by_id") @db.Uuid
+  completionApprovedById String?            @map("completion_approved_by_id") @db.Uuid
+  completionApprovedAt  DateTime?           @map("completion_approved_at") @db.Timestamptz(6)
+  completionLat         Decimal?            @map("completion_lat") @db.Decimal(9, 6)
+  completionLng         Decimal?            @map("completion_lng") @db.Decimal(9, 6)
+  completionNotes       String?             @map("completion_notes")
+  customerConfirmedName String?             @map("customer_confirmed_name")
+  customerRating        Int?                @map("customer_rating") // 1..5
+  customerFeedback      String?             @map("customer_feedback")
+  cancelledAt           DateTime?           @map("cancelled_at") @db.Timestamptz(6)
+  cancellationReason    String?             @map("cancellation_reason")
+  actualDistanceKm      Decimal?            @map("actual_distance_km") @db.Decimal(8, 2) // from GPS track
+  /// Optimistic concurrency for offline sync conflict detection.
+  version               Int                 @default(1)
+  assignments           JobAssignment[]
+  statusHistory         JobStatusHistory[]
+  payments              Payment[]
+  allocations           PaymentAllocation[]
+  expenses              Expense[]
+  attachments           JobAttachment[]
+  completions           JobCompletion[]
+  inventoryItems        InventoryItem[]
+  materialMovements     StockMovement[]
+  damageClaims          DamageClaim[]
+  priceAdjustments      JobPriceAdjustment[]
+  trackingSessions      GpsTrackingSession[]
+  invoices              Invoice[]
+  createdById           String              @map("created_by_id") @db.Uuid
+  createdAt             DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt             DateTime            @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt             DateTime?           @map("deleted_at") @db.Timestamptz(6)
+
+  @@index([status, scheduledStart])
+  @@index([completedAt])
+  @@index([customerId])
+  @@index([vehicleId, scheduledStart])
+  @@map("moving_jobs")
+}
+
+/// Extra charges agreed on the day (more floors, extra truck trip). Immutable; void + re-add to change.
+model JobPriceAdjustment {
+  id          String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  jobId       String         @map("job_id") @db.Uuid
+  job         MovingJob      @relation(fields: [jobId], references: [id])
+  amount      Decimal        @db.Decimal(14, 2) // may be negative (discount)
+  reason      String
+  status      ApprovalStatus @default(PENDING)
+  requestedById String       @map("requested_by_id") @db.Uuid
+  approvedById  String?      @map("approved_by_id") @db.Uuid
+  createdAt   DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("job_price_adjustments")
+}
+
+model JobAssignment {
+  id           String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  jobId        String           @map("job_id") @db.Uuid
+  job          MovingJob        @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  employeeId   String           @map("employee_id") @db.Uuid
+  employee     Employee         @relation(fields: [employeeId], references: [id])
+  role         AssignmentRole
+  status       AssignmentStatus @default(ASSIGNED)
+  /// Copied from job for the EXCLUDE overlap constraint (sql/001).
+  windowStart  DateTime         @map("window_start") @db.Timestamptz(6)
+  windowEnd    DateTime         @map("window_end") @db.Timestamptz(6)
+  checkInAt    DateTime?        @map("check_in_at") @db.Timestamptz(6)
+  checkOutAt   DateTime?        @map("check_out_at") @db.Timestamptz(6)
+  assignedById String           @map("assigned_by_id") @db.Uuid
+  createdAt    DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@unique([jobId, employeeId])
+  @@index([employeeId, windowStart])
+  @@map("job_assignments")
+}
+
+model JobStatusHistory {
+  id          String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  jobId       String     @map("job_id") @db.Uuid
+  job         MovingJob  @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  fromStatus  JobStatus? @map("from_status")
+  toStatus    JobStatus  @map("to_status")
+  changedById String     @map("changed_by_id") @db.Uuid
+  /// When it happened on the device (offline-safe). Server time is createdAt.
+  occurredAt  DateTime   @map("occurred_at") @db.Timestamptz(6)
+  latitude    Decimal?   @db.Decimal(9, 6)
+  longitude   Decimal?   @db.Decimal(9, 6)
+  note        String?
+  operationId String?    @unique @map("operation_id") // idempotency for offline replays
+  createdAt   DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([jobId, occurredAt])
+  @@map("job_status_history")
+}
+
+model JobAttachment {
+  id           String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  jobId        String         @map("job_id") @db.Uuid
+  job          MovingJob      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  kind         AttachmentKind
+  storageKey   String         @map("storage_key") // never a public URL; served via signed URL
+  mimeType     String         @map("mime_type")
+  sizeBytes    Int            @map("size_bytes")
+  sha256       String
+  latitude     Decimal?       @db.Decimal(9, 6)
+  longitude    Decimal?       @db.Decimal(9, 6)
+  takenAt      DateTime?      @map("taken_at") @db.Timestamptz(6)
+  uploadedById String         @map("uploaded_by_id") @db.Uuid
+  createdAt    DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("job_attachments")
+}
+
+model JobCompletion {
+  id                     String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  jobId                  String                 @map("job_id") @db.Uuid
+  job                    MovingJob              @relation(fields: [jobId], references: [id])
+  submittedById          String                 @map("submitted_by_id") @db.Uuid
+  submittedAt            DateTime               @map("submitted_at") @db.Timestamptz(6)
+  pinLat                 Decimal                @map("pin_lat") @db.Decimal(9, 6)
+  pinLng                 Decimal                @map("pin_lng") @db.Decimal(9, 6)
+  pinSource              String                 @map("pin_source")
+  gpsLat                 Decimal?               @map("gps_lat") @db.Decimal(9, 6)
+  gpsLng                 Decimal?               @map("gps_lng") @db.Decimal(9, 6)
+  gpsAccuracyM           Decimal?               @map("gps_accuracy_m") @db.Decimal(8, 2)
+  gpsRecordedAt          DateTime?              @map("gps_recorded_at") @db.Timestamptz(6)
+  gpsIsMock              Boolean                @default(false) @map("gps_is_mock")
+  distanceToDestinationM Int?                   @map("distance_to_destination_m")
+  pinToGpsM              Int?                   @map("pin_to_gps_m")
+  flags                  String[]
+  recipientName          String?                @map("recipient_name")
+  note                   String?
+  photoKeys              String[]               @map("photo_keys")
+  status                 CompletionReviewStatus @default(PENDING)
+  reviewedById           String?                @map("reviewed_by_id") @db.Uuid
+  reviewedAt             DateTime?              @map("reviewed_at") @db.Timestamptz(6)
+  confirmationMethod     String?                @map("confirmation_method")
+  reviewNotes            String?                @map("review_notes")
+  calledNumber           String?                @map("called_number")
+  operationId            String                 @unique @map("operation_id")
+  createdAt              DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([jobId, createdAt])
+  @@index([status])
+  @@map("job_completions")
+}
+
+model DamageClaim {
+  id               String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number           String      @unique @default(dbgenerated()) // CLM-000001
+  jobId            String      @map("job_id") @db.Uuid
+  job              MovingJob   @relation(fields: [jobId], references: [id])
+  inventoryItemId  String?     @map("inventory_item_id") @db.Uuid
+  description      String
+  reportedBy       String      @map("reported_by") // CUSTOMER | CREW
+  claimedAmount    Decimal?    @map("claimed_amount") @db.Decimal(14, 2)
+  settledAmount    Decimal?    @map("settled_amount") @db.Decimal(14, 2)
+  responsibleEmployeeId String? @map("responsible_employee_id") @db.Uuid
+  status           ClaimStatus @default(REPORTED)
+  settlementExpenseId String?  @unique @map("settlement_expense_id") @db.Uuid // DAMAGE_SETTLEMENT expense
+  createdAt        DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("damage_claims")
+}
+
+// ----------------------------------------------------------------------------
+// MONEY IN: PAYMENTS, ALLOCATIONS, INVOICES
+// ----------------------------------------------------------------------------
+
+/// Cash actually received from (or refunded to) a customer. Immutable once approved.
+model Payment {
+  id              String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  receiptNumber   String              @unique @default(dbgenerated()) @map("receipt_number") // RCP-000001
+  customerId      String              @map("customer_id") @db.Uuid
+  customer        Customer            @relation(fields: [customerId], references: [id])
+  appointmentId   String?             @map("appointment_id") @db.Uuid
+  appointment     Appointment?        @relation(fields: [appointmentId], references: [id])
+  jobId           String?             @map("job_id") @db.Uuid
+  job             MovingJob?          @relation(fields: [jobId], references: [id])
+  type            PaymentType
+  method          PaymentMethod
+  amount          Decimal             @db.Decimal(14, 2) // always > 0
+  transactionRef  String?             @map("transaction_ref") // Telebirr/bank reference, unique per method
+  receivedAt      DateTime            @map("received_at") @db.Timestamptz(6)
+  receivedById    String              @map("received_by_id") @db.Uuid
+  status          ApprovalStatus      @default(APPROVED)
+  reversalOfId    String?             @unique @map("reversal_of_id") @db.Uuid
+  notes           String?
+  operationId     String?             @unique @map("operation_id")
+  allocations     PaymentAllocation[]
+  createdAt       DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@unique([method, transactionRef])
+  @@index([receivedAt])
+  @@index([jobId])
+  @@map("payments")
+}
+
+/// One payment can settle several jobs (e.g. an office customer pays for 3 moves).
+/// If a payment has no allocations, it is attributed to payments.job_id / appointment's job.
+model PaymentAllocation {
+  id        String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  paymentId String    @map("payment_id") @db.Uuid
+  payment   Payment   @relation(fields: [paymentId], references: [id])
+  jobId     String    @map("job_id") @db.Uuid
+  job       MovingJob @relation(fields: [jobId], references: [id])
+  amount    Decimal   @db.Decimal(14, 2)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@unique([paymentId, jobId])
+  @@map("payment_allocations")
+}
+
+model Invoice {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number      String    @unique // INV-2017-000001 (per Ethiopian fiscal year, configurable)
+  customerId  String    @map("customer_id") @db.Uuid
+  customer    Customer  @relation(fields: [customerId], references: [id])
+  jobId       String?   @map("job_id") @db.Uuid
+  job         MovingJob? @relation(fields: [jobId], references: [id])
+  issuedAt    DateTime  @map("issued_at") @db.Timestamptz(6)
+  dueAt       DateTime? @map("due_at") @db.Timestamptz(6)
+  subtotal    Decimal   @db.Decimal(14, 2)
+  vatRate     Decimal   @default(0) @map("vat_rate") @db.Decimal(5, 4) // 0.15
+  vatAmount   Decimal   @default(0) @map("vat_amount") @db.Decimal(14, 2)
+  withholdingAmount Decimal @default(0) @map("withholding_amount") @db.Decimal(14, 2)
+  total       Decimal   @db.Decimal(14, 2)
+  voidedAt    DateTime? @map("voided_at") @db.Timestamptz(6)
+  voidReason  String?   @map("void_reason")
+  createdById String    @map("created_by_id") @db.Uuid
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("invoices")
+}
+
+// ----------------------------------------------------------------------------
+// MONEY OUT: SINGLE EXPENSE LEDGER (daily + monthly), SALARIES, CASH ADVANCES
+// ----------------------------------------------------------------------------
+
+/// Category labels are configurable (incl. the wireframe's "Competitor" and "Jordan").
+/// A category belongs to exactly one scope, so the same spend cannot appear on both screens.
+model ExpenseCategory {
+  id                String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code              String       @unique // LABOR, PACKERS, SUPERVISOR, DRIVER, COMPETITOR, JORDAN, STAIRS, CONVEYOR, ADDITIONAL, MISC, FUEL_DAILY, FUEL_MONTHLY, ...
+  nameEn            String       @map("name_en")
+  nameAm            String       @map("name_am")
+  scope             ExpenseScope
+  kind              ExpenseKind
+  requiresEmployee  Boolean      @default(false) @map("requires_employee")
+  requiresJob       Boolean      @default(false) @map("requires_job")
+  requiresVehicle   Boolean      @default(false) @map("requires_vehicle")
+  requiresReceiptAbove Decimal?  @map("requires_receipt_above") @db.Decimal(14, 2)
+  autoApproveBelow  Decimal?     @map("auto_approve_below") @db.Decimal(14, 2)
+  isActive          Boolean      @default(true) @map("is_active")
+  sortOrder         Int          @default(0) @map("sort_order")
+  expenses          Expense[]
+
+  @@map("expense_categories")
+}
+
+/// THE expense ledger. Views `daily_expenses` and `monthly_expenses` (sql/001) project it by scope.
+/// Every real-world spend is ONE row here. Fuel adds a FuelLog detail row; maintenance adds a
+/// MaintenanceRecord; material purchases add StockMovement(PURCHASE_IN). Details never carry amounts
+/// that are summed into P&L — only this table does.
+model Expense {
+  id              String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number          String          @unique @default(dbgenerated()) // EXP-000001
+  scope           ExpenseScope
+  categoryId      String          @map("category_id") @db.Uuid
+  category        ExpenseCategory @relation(fields: [categoryId], references: [id])
+  jobId           String?         @map("job_id") @db.Uuid
+  job             MovingJob?      @relation(fields: [jobId], references: [id])
+  employeeId      String?         @map("employee_id") @db.Uuid
+  employee        Employee?       @relation("ExpenseEmployee", fields: [employeeId], references: [id])
+  vehicleId       String?         @map("vehicle_id") @db.Uuid
+  vehicle         Vehicle?        @relation(fields: [vehicleId], references: [id])
+  amount          Decimal         @db.Decimal(14, 2) // > 0
+  /// Accounting date in Addis local time. DAILY: the day spent. MONTHLY: any day in the month.
+  expenseDate     DateTime        @map("expense_date") @db.Date
+  /// Derived from expense_date for MONTHLY (generated column in sql/001). Kept for fast grouping.
+  periodYear      Int             @map("period_year")
+  periodMonth     Int             @map("period_month")
+  paymentMethod   PaymentMethod   @map("payment_method")
+  vendor          String?
+  receiptNumber   String?         @map("receipt_number")
+  description     String?
+  cashAdvanceId   String?         @map("cash_advance_id") @db.Uuid // paid from a supervisor float
+  cashAdvance     CashAdvance?    @relation(fields: [cashAdvanceId], references: [id])
+  status          ApprovalStatus  @default(PENDING)
+  recordedById    String          @map("recorded_by_id") @db.Uuid
+  approvedById    String?         @map("approved_by_id") @db.Uuid
+  approvedAt      DateTime?       @map("approved_at") @db.Timestamptz(6)
+  rejectionReason String?         @map("rejection_reason")
+  reversalOfId    String?         @unique @map("reversal_of_id") @db.Uuid
+  attachmentKey   String?         @map("attachment_key")
+  operationId     String?         @unique @map("operation_id")
+  fuelLog         FuelLog?
+  maintenance     MaintenanceRecord?
+  createdAt       DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt       DateTime        @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([scope, expenseDate])
+  @@index([periodYear, periodMonth])
+  @@index([jobId])
+  @@index([employeeId])
+  @@index([status])
+  @@map("expenses")
+}
+
+/// Float handed to a supervisor for on-the-day job costs (labor, stairs, conveyor, fuel top-up).
+model CashAdvance {
+  id            String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  number        String            @unique @default(dbgenerated()) // ADV-000001
+  employeeId    String            @map("employee_id") @db.Uuid
+  employee      Employee          @relation(fields: [employeeId], references: [id])
+  jobId         String?           @map("job_id") @db.Uuid
+  amountIssued  Decimal           @map("amount_issued") @db.Decimal(14, 2)
+  amountReturned Decimal          @default(0) @map("amount_returned") @db.Decimal(14, 2)
+  issuedAt      DateTime          @map("issued_at") @db.Timestamptz(6)
+  settledAt     DateTime?         @map("settled_at") @db.Timestamptz(6)
+  status        CashAdvanceStatus @default(ISSUED)
+  issuedById    String            @map("issued_by_id") @db.Uuid
+  expenses      Expense[]
+  /// NOT an expense. Only the Expense rows paid out of it are expenses. Unspent = amountIssued - sum(expenses) - amountReturned.
+
+  @@map("cash_advances")
+}
+
+/// Salary accrual per employee per month. Salary is NEVER recorded in `expenses`.
+model SalaryRecord {
+  id             String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  employeeId     String          @map("employee_id") @db.Uuid
+  employee       Employee        @relation(fields: [employeeId], references: [id])
+  periodYear     Int             @map("period_year") // Gregorian by default; see settings.payroll_calendar
+  periodMonth    Int             @map("period_month")
+  position       String
+  grossSalary    Decimal         @map("gross_salary") @db.Decimal(14, 2)
+  allowances     Decimal         @default(0) @db.Decimal(14, 2)
+  deductions     Decimal         @default(0) @db.Decimal(14, 2) // advances recovered, absences
+  incomeTax      Decimal         @default(0) @map("income_tax") @db.Decimal(14, 2)
+  pensionEmployee Decimal        @default(0) @map("pension_employee") @db.Decimal(14, 2) // 7%
+  pensionEmployer Decimal        @default(0) @map("pension_employer") @db.Decimal(14, 2) // 11% (company cost)
+  netPayable     Decimal         @map("net_payable") @db.Decimal(14, 2)
+  amountPaid     Decimal         @default(0) @map("amount_paid") @db.Decimal(14, 2) // maintained from salary_payments
+  status         SalaryStatus    @default(UNPAID)
+  /// 0 = original; >0 = authorized adjustment record for the same month.
+  adjustmentSeq  Int             @default(0) @map("adjustment_seq")
+  adjustmentReason String?       @map("adjustment_reason")
+  approvedById   String?         @map("approved_by_id") @db.Uuid
+  payments       SalaryPayment[]
+  createdById    String          @map("created_by_id") @db.Uuid
+  createdAt      DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime        @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@unique([employeeId, periodYear, periodMonth, adjustmentSeq])
+  @@map("salary_records")
+}
+
+model SalaryPayment {
+  id             String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  salaryRecordId String        @map("salary_record_id") @db.Uuid
+  salaryRecord   SalaryRecord  @relation(fields: [salaryRecordId], references: [id])
+  amount         Decimal       @db.Decimal(14, 2)
+  paidAt         DateTime      @map("paid_at") @db.Timestamptz(6)
+  method         PaymentMethod
+  reference      String?
+  paidById       String        @map("paid_by_id") @db.Uuid
+  createdAt      DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("salary_payments")
+}
+
+/// Month-end lock. When CLOSED, no financial row dated inside the period can be inserted/changed
+/// (enforced by trigger in sql/001). Corrections go into the next open period as adjustments.
+model AccountingPeriod {
+  id         String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  year       Int
+  month      Int
+  status     PeriodStatus @default(OPEN)
+  closedById String?      @map("closed_by_id") @db.Uuid
+  closedAt   DateTime?    @map("closed_at") @db.Timestamptz(6)
+  snapshot   Json? // frozen P&L numbers at close time
+
+  @@unique([year, month])
+  @@map("accounting_periods")
+}
+
+model Budget {
+  id         String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  year       Int
+  month      Int
+  categoryId String? @map("category_id") @db.Uuid // null = revenue target
+  amount     Decimal @db.Decimal(14, 2)
+
+  @@unique([year, month, categoryId])
+  @@map("budgets")
+}
+
+// ----------------------------------------------------------------------------
+// PACKING MATERIALS INVENTORY
+// ----------------------------------------------------------------------------
+
+model Material {
+  id            String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code          String          @unique // BOX_L, BOX_M, TAPE, BUBBLE_WRAP, STRETCH_FILM, BLANKET, PAINT
+  nameEn        String          @map("name_en")
+  nameAm        String          @map("name_am")
+  unit          String // pcs, roll, m, litre
+  reorderLevel  Decimal         @default(0) @map("reorder_level") @db.Decimal(10, 2)
+  /// Weighted-average unit cost, maintained on PURCHASE_IN. Used for job costing only.
+  avgUnitCost   Decimal         @default(0) @map("avg_unit_cost") @db.Decimal(14, 4)
+  /// Price charged to customers per unit when billed separately.
+  salePrice     Decimal?        @map("sale_price") @db.Decimal(14, 2)
+  movements     StockMovement[]
+
+  @@map("materials")
+}
+
+/// Quantity ledger. PURCHASE_IN links to the MATERIALS_PURCHASE expense (the P&L cost).
+/// JOB_CONSUMPTION carries a cost for JOB PROFITABILITY reports only; it is never added to P&L,
+/// otherwise the purchase would be counted twice.
+model StockMovement {
+  id         String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  materialId String            @map("material_id") @db.Uuid
+  material   Material          @relation(fields: [materialId], references: [id])
+  type       StockMovementType
+  quantity   Decimal           @db.Decimal(10, 2) // signed: + in, - out
+  unitCost   Decimal           @map("unit_cost") @db.Decimal(14, 4)
+  jobId      String?           @map("job_id") @db.Uuid
+  job        MovingJob?        @relation(fields: [jobId], references: [id])
+  expenseId  String?           @map("expense_id") @db.Uuid
+  note       String?
+  recordedById String          @map("recorded_by_id") @db.Uuid
+  occurredAt DateTime          @map("occurred_at") @db.Timestamptz(6)
+  operationId String?          @unique @map("operation_id")
+
+  @@index([materialId, occurredAt])
+  @@map("stock_movements")
+}
+
+// ----------------------------------------------------------------------------
+// FLEET
+// ----------------------------------------------------------------------------
+
+model Vehicle {
+  id                 String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  registrationNumber String              @unique @map("registration_number") // e.g. "3-A12345 AA"
+  name               String // "Isuzu FSR #2"
+  model              String?
+  type               VehicleType
+  capacityM3         Decimal?            @map("capacity_m3") @db.Decimal(6, 2)
+  capacityKg         Int?                @map("capacity_kg")
+  status             VehicleStatus       @default(AVAILABLE)
+  defaultDriverId    String?             @map("default_driver_id") @db.Uuid
+  currentOdometerKm  Int?                @map("current_odometer_km")
+  fuelType           String              @default("DIESEL") @map("fuel_type")
+  isActive           Boolean             @default(true) @map("is_active")
+  gpsDevice          GpsDevice?
+  lastLatitude       Decimal?            @map("last_latitude") @db.Decimal(9, 6)
+  lastLongitude      Decimal?            @map("last_longitude") @db.Decimal(9, 6)
+  lastLocationAt     DateTime?           @map("last_location_at") @db.Timestamptz(6)
+  lastLocationSource GpsSource?          @map("last_location_source")
+  jobs               MovingJob[]
+  assignments        VehicleAssignment[]
+  documents          VehicleDocument[]
+  expenses           Expense[]
+  fuelLogs           FuelLog[]
+  maintenance        MaintenanceRecord[]
+  maintenancePlans   MaintenancePlan[]
+  createdAt          DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime            @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt          DateTime?           @map("deleted_at") @db.Timestamptz(6)
+
+  @@map("vehicles")
+}
+
+/// Driver <-> vehicle custody history (who had the truck when).
+model VehicleAssignment {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  vehicleId  String    @map("vehicle_id") @db.Uuid
+  vehicle    Vehicle   @relation(fields: [vehicleId], references: [id])
+  employeeId String    @map("employee_id") @db.Uuid
+  employee   Employee  @relation(fields: [employeeId], references: [id])
+  startAt    DateTime  @map("start_at") @db.Timestamptz(6)
+  endAt      DateTime? @map("end_at") @db.Timestamptz(6)
+  startOdometerKm Int? @map("start_odometer_km")
+  endOdometerKm   Int? @map("end_odometer_km")
+
+  @@index([vehicleId, startAt])
+  @@map("vehicle_assignments")
+}
+
+model VehicleDocument {
+  id         String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  vehicleId  String              @map("vehicle_id") @db.Uuid
+  vehicle    Vehicle             @relation(fields: [vehicleId], references: [id])
+  type       VehicleDocumentType
+  number     String?
+  issuedAt   DateTime?           @map("issued_at") @db.Date
+  expiresAt  DateTime            @map("expires_at") @db.Date
+  storageKey String?             @map("storage_key")
+  remindDaysBefore Int           @default(30) @map("remind_days_before")
+
+  @@index([expiresAt])
+  @@map("vehicle_documents")
+}
+
+/// Detail for a FUEL expense. One expense <-> at most one fuel log (unique), so fuel is counted once.
+model FuelLog {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  expenseId    String   @unique @map("expense_id") @db.Uuid
+  expense      Expense  @relation(fields: [expenseId], references: [id])
+  vehicleId    String   @map("vehicle_id") @db.Uuid
+  vehicle      Vehicle  @relation(fields: [vehicleId], references: [id])
+  litres       Decimal  @db.Decimal(8, 2)
+  pricePerLitre Decimal @map("price_per_litre") @db.Decimal(10, 2)
+  odometerKm   Int      @map("odometer_km")
+  station      String?
+  isFullTank   Boolean  @default(true) @map("is_full_tank")
+  filledAt     DateTime @map("filled_at") @db.Timestamptz(6)
+
+  @@index([vehicleId, filledAt])
+  @@map("fuel_logs")
+}
+
+model MaintenanceRecord {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  expenseId   String?  @unique @map("expense_id") @db.Uuid // null if done under warranty / free
+  expense     Expense? @relation(fields: [expenseId], references: [id])
+  vehicleId   String   @map("vehicle_id") @db.Uuid
+  vehicle     Vehicle  @relation(fields: [vehicleId], references: [id])
+  type        String // ENGINE_OIL, TIRES, BRAKES, REPAIR, SERVICE, PAINT, OTHER
+  description String
+  odometerKm  Int?     @map("odometer_km")
+  garage      String?
+  startedAt   DateTime @map("started_at") @db.Timestamptz(6)
+  completedAt DateTime? @map("completed_at") @db.Timestamptz(6)
+
+  @@map("maintenance_records")
+}
+
+model MaintenancePlan {
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  vehicleId       String   @map("vehicle_id") @db.Uuid
+  vehicle         Vehicle  @relation(fields: [vehicleId], references: [id])
+  type            String // ENGINE_OIL every 5,000 km or 90 days
+  everyKm         Int?     @map("every_km")
+  everyDays       Int?     @map("every_days")
+  lastDoneKm      Int?     @map("last_done_km")
+  lastDoneAt      DateTime? @map("last_done_at") @db.Date
+
+  @@map("maintenance_plans")
+}
+
+// ----------------------------------------------------------------------------
+// GPS
+// ----------------------------------------------------------------------------
+
+model GpsDevice {
+  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  vehicleId       String?   @unique @map("vehicle_id") @db.Uuid
+  vehicle         Vehicle?  @relation(fields: [vehicleId], references: [id])
+  provider        String // "generic-http", "traccar", "teltonika-tcp", "mqtt-x"...
+  externalId      String    @map("external_id") // IMEI / provider device id
+  /// Encrypted at rest (AES-GCM, key from env). NEVER sent to the Flutter app.
+  credentialsEnc  String?   @map("credentials_enc")
+  isActive        Boolean   @default(true) @map("is_active")
+  lastSeenAt      DateTime? @map("last_seen_at") @db.Timestamptz(6)
+  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@unique([provider, externalId])
+  @@map("gps_devices")
+}
+
+model GpsTrackingSession {
+  id          String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  driverId    String                @map("driver_id") @db.Uuid // employees.id
+  vehicleId   String?               @map("vehicle_id") @db.Uuid
+  jobId       String?               @map("job_id") @db.Uuid
+  job         MovingJob?            @relation(fields: [jobId], references: [id])
+  source      GpsSource
+  status      TrackingSessionStatus @default(ACTIVE)
+  startedAt   DateTime              @map("started_at") @db.Timestamptz(6)
+  endedAt     DateTime?             @map("ended_at") @db.Timestamptz(6)
+  endReason   String?               @map("end_reason") // JOB_COMPLETED, DRIVER_STOPPED, PERMISSION_REVOKED, SHIFT_END
+  intervalSec Int                   @default(15) @map("interval_sec")
+  distanceKm  Decimal?              @map("distance_km") @db.Decimal(8, 2)
+  consentAt   DateTime              @map("consent_at") @db.Timestamptz(6) // driver acknowledged tracking notice
+
+  @@index([vehicleId, startedAt])
+  @@map("gps_tracking_sessions")
+}
+
+/// High-volume table, range-partitioned by month in sql/001. Prisma reads it; inserts use COPY/batch.
+model GpsLocation {
+  id          BigInt    @default(autoincrement())
+  source      GpsSource
+  vehicleId   String?   @map("vehicle_id") @db.Uuid
+  driverId    String?   @map("driver_id") @db.Uuid
+  deviceId    String?   @map("device_id") @db.Uuid
+  sessionId   String?   @map("session_id") @db.Uuid
+  jobId       String?   @map("job_id") @db.Uuid
+  latitude    Decimal   @db.Decimal(9, 6)
+  longitude   Decimal   @db.Decimal(9, 6)
+  accuracyM   Decimal?  @map("accuracy_m") @db.Decimal(7, 2)
+  speedKmh    Decimal?  @map("speed_kmh") @db.Decimal(6, 2)
+  heading     Decimal?  @db.Decimal(5, 2)
+  altitudeM   Decimal?  @map("altitude_m") @db.Decimal(7, 2)
+  batteryPct  Int?      @map("battery_pct")
+  isMock      Boolean   @default(false) @map("is_mock") // Android mock-location flag
+  recordedAt  DateTime  @map("recorded_at") @db.Timestamptz(6) // device time of fix
+  receivedAt  DateTime  @default(now()) @map("received_at") @db.Timestamptz(6)
+  clientPointId String? @map("client_point_id") // dedupe of offline batches
+
+  @@id([id, recordedAt])
+  @@unique([sessionId, clientPointId, recordedAt])
+  @@index([vehicleId, recordedAt])
+  @@map("gps_locations")
+}
+
+model Geofence {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name       String // "Head office yard", or auto-created per job pickup/destination
+  latitude   Decimal  @db.Decimal(9, 6)
+  longitude  Decimal  @db.Decimal(9, 6)
+  radiusM    Int      @map("radius_m")
+  jobId      String?  @map("job_id") @db.Uuid
+  kind       String // DEPOT | PICKUP | DESTINATION | RESTRICTED
+  isActive   Boolean  @default(true) @map("is_active")
+
+  @@map("geofences")
+}
+
+model GpsAlert {
+  id           String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  type         GpsAlertType
+  vehicleId    String?      @map("vehicle_id") @db.Uuid
+  driverId     String?      @map("driver_id") @db.Uuid
+  jobId        String?      @map("job_id") @db.Uuid
+  geofenceId   String?      @map("geofence_id") @db.Uuid
+  latitude     Decimal?     @db.Decimal(9, 6)
+  longitude    Decimal?     @db.Decimal(9, 6)
+  value        Decimal?     @db.Decimal(10, 2) // speed, idle minutes...
+  occurredAt   DateTime     @map("occurred_at") @db.Timestamptz(6)
+  acknowledgedById String?  @map("acknowledged_by_id") @db.Uuid
+  acknowledgedAt   DateTime? @map("acknowledged_at") @db.Timestamptz(6)
+
+  @@index([vehicleId, occurredAt])
+  @@map("gps_alerts")
+}
+
+// ----------------------------------------------------------------------------
+// PLATFORM
+// ----------------------------------------------------------------------------
+
+model Notification {
+  id         String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId     String           @map("user_id") @db.Uuid
+  user       User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type       NotificationType
+  titleEn    String           @map("title_en")
+  titleAm    String           @map("title_am")
+  bodyEn     String           @map("body_en")
+  bodyAm     String           @map("body_am")
+  entityType String?          @map("entity_type") // job, appointment, expense, vehicle
+  entityId   String?          @map("entity_id") @db.Uuid
+  readAt     DateTime?        @map("read_at") @db.Timestamptz(6)
+  pushedAt   DateTime?        @map("pushed_at") @db.Timestamptz(6)
+  createdAt  DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([userId, readAt])
+  @@map("notifications")
+}
+
+/// Outbound SMS to customers (confirmation, reminder, tracking link, receipt). Provider-agnostic.
+model SmsMessage {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  toPhone    String    @map("to_phone")
+  body       String
+  template   String // APPOINTMENT_CONFIRMED, REMINDER_24H, TEAM_EN_ROUTE, RECEIPT, FEEDBACK_REQUEST
+  provider   String
+  providerMessageId String? @map("provider_message_id")
+  status     String    @default("QUEUED") // QUEUED | SENT | DELIVERED | FAILED
+  entityType String?   @map("entity_type")
+  entityId   String?   @map("entity_id") @db.Uuid
+  sentAt     DateTime? @map("sent_at") @db.Timestamptz(6)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("sms_messages")
+}
+
+/// Append-only. Written in the same transaction as the change it describes.
+model AuditLog {
+  id         BigInt   @id @default(autoincrement())
+  actorId    String?  @map("actor_id") @db.Uuid
+  actorRole  String?  @map("actor_role")
+  action     String // CREATE | UPDATE | DELETE | APPROVE | REJECT | LOGIN | LOGIN_FAILED | EXPORT | VIEW_SENSITIVE
+  entityType String   @map("entity_type")
+  entityId   String?  @map("entity_id")
+  before     Json?
+  after      Json?
+  ip         String?
+  userAgent  String?  @map("user_agent")
+  requestId  String?  @map("request_id")
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([entityType, entityId])
+  @@index([actorId, createdAt])
+  @@map("audit_logs")
+}
+
+/// Server-side idempotency for every mutating request carrying an Idempotency-Key header
+/// (all offline-queued operations do).
+model IdempotencyKey {
+  key          String   @id
+  userId       String   @map("user_id") @db.Uuid
+  method       String
+  path         String
+  requestHash  String   @map("request_hash")
+  responseCode Int      @map("response_code")
+  responseBody Json     @map("response_body")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([createdAt])
+  @@map("idempotency_keys")
+}
+
+/// Key/value settings: company name & logo key, revenue recognition policy, VAT rate,
+/// completion approval workflow, GPS intervals & retention, stale thresholds, invoice numbering, etc.
+model ApplicationSetting {
+  key         String   @id
+  value       Json
+  description String?
+  isSecret    Boolean  @default(false) @map("is_secret")
+  updatedById String?  @map("updated_by_id") @db.Uuid
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("application_settings")
+}
+
+model ScheduledReport {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  reportCode  String   @map("report_code") // DAILY_CLOSING, MONTHLY_PNL, AR_AGING...
+  cron        String // "0 20 * * *" evaluated in Africa/Addis_Ababa
+  format      String // PDF | XLSX
+  params      Json
+  recipientUserIds String[] @map("recipient_user_ids") @db.Uuid
+  isActive    Boolean  @default(true) @map("is_active")
+  lastRunAt   DateTime? @map("last_run_at") @db.Timestamptz(6)
+
+  @@map("scheduled_reports")
+}
+
+model ReportExport {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  reportCode  String   @map("report_code")
+  params      Json
+  format      String
+  storageKey  String   @map("storage_key")
+  requestedById String @map("requested_by_id") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  expiresAt   DateTime @map("expires_at") @db.Timestamptz(6)
+
+  @@map("report_exports")
+}

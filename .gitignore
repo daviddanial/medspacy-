@@ -1,0 +1,30 @@
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.jks
+*.keystore
+
+# Backend
+backend/node_modules/
+backend/dist/
+backend/uploads/
+backend/coverage/
+backend/*.log
+
+# Flutter / Android
+app/build/
+app/.dart_tool/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/android/.gradle/
+app/android/local.properties
+app/android/key.properties
+app/**/*.iml
+app/.idea/
+
+# OS / editor
+.DS_Store
+*.swp
