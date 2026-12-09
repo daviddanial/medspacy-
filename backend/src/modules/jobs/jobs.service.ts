@@ -13,7 +13,11 @@ import {
 
 /** Convert an appointment into a job, preserving customer, schedule, price and advance payments. */
 export async function convertAppointment(req: Request, appointmentId: string, input: { serviceType?: ServiceType; description?: string }) {
-  return financialTx(async (tx) => {
+  return financialTx((tx) => convertAppointmentTx(tx, req, appointmentId, input));
+}
+
+/** Same conversion inside an existing transaction (Fix 13 driver offers). */
+export async function convertAppointmentTx(tx: Tx, req: Request, appointmentId: string, input: { serviceType?: ServiceType; description?: string } = {}) {
     const appt = await tx.appointment.findUnique({ where: { id: appointmentId } });
     if (!appt || appt.deletedAt) throw NotFound('Appointment');
     if (!['PENDING', 'CONFIRMED', 'RESCHEDULED'].includes(appt.status)) {
@@ -36,6 +40,8 @@ export async function convertAppointment(req: Request, appointmentId: string, in
         createdById: req.user!.id,
       },
     });
+    // Fix 03: the vehicle slots held by the appointment now belong to the job too.
+    await tx.vehicleSlotBooking.updateMany({ where: { appointmentId: appt.id, releasedAt: null }, data: { jobId: job.id } });
     // Advance payments taken on the appointment now belong to the job (linkage only, amount untouched).
     await tx.payment.updateMany({ where: { appointmentId: appt.id, jobId: null }, data: { jobId: job.id } });
     await tx.appointment.update({ where: { id: appt.id }, data: { status: 'CONVERTED_TO_JOB' } });
@@ -48,7 +54,6 @@ export async function convertAppointment(req: Request, appointmentId: string, in
 
     await audit(tx, req, 'CREATE', 'moving_job', job.id, null, job);
     return job;
-  });
 }
 
 /**
@@ -128,11 +133,13 @@ export async function updateStatus(req: Request, jobId: string, input: StatusUpd
     const to = input.toStatus;
     const from = job.status as JobStatus;
     if (from === 'CANCELLED') throw Conflict('JOB_CANCELLED', 'This job was cancelled by the office');
-    // Fix 01: finishing needs a map pin + evidence; confirming needs a stated method.
+    // Fix 01: finishing a job needs a map pin + evidence, and confirming needs a method.
+    // Both go through /jobs/:id/completion[/confirm], never through the plain status endpoint.
     if (to === 'PENDING_APPROVAL' || to === 'COMPLETED') {
       throw Conflict('USE_COMPLETION_ENDPOINT', 'Use "Finish job" (driver) or "Confirm completion" (dispatcher)');
     }
 
+    // Field crew asking for COMPLETED get PENDING_APPROVAL if approval is required.
     const isApprover = can(user, P.JOBS_COMPLETE_APPROVE);
     const isOffice = can(user, P.JOBS_WRITE);
 
@@ -142,7 +149,13 @@ export async function updateStatus(req: Request, jobId: string, input: StatusUpd
       return { job, replayed: true, stale: true };
     }
 
+    // Sending a job back from "awaiting confirmation" is a rejection with a reason (completion endpoint).
     if (from === 'PENDING_APPROVAL' && to === 'UNLOADING') throw Conflict('USE_COMPLETION_ENDPOINT', 'Use "Reject completion" and give a reason');
+
+    // Fix 10 — capacity is by truck, not by crew. No truck, no start.
+    if (to === 'TEAM_EN_ROUTE' && !job.vehicleId) {
+      throw Conflict('VEHICLE_REQUIRED', 'Choose a truck for this job before starting');
+    }
 
     if (!canTransition(from, to, job.serviceType as ServiceType)) {
       if (flowRank(from) >= flowRank(to) && to !== 'CANCELLED') return { job, replayed: true, stale: true };
@@ -156,8 +169,10 @@ export async function updateStatus(req: Request, jobId: string, input: StatusUpd
 
     const occurredAt = new Date(input.occurredAt);
     const now = new Date();
+    // Reject device clocks that are wildly off (> 10 min in the future).
     const effectiveAt = occurredAt.getTime() > now.getTime() + 10 * 60_000 ? now : occurredAt;
 
+    // Completion (PENDING_APPROVAL / COMPLETED) is handled by completion.service.ts (Fix 01).
     const data: Record<string, unknown> = { status: to, version: { increment: 1 } };
     const tsField = STATUS_TIMESTAMP[to];
     if (tsField) data[tsField] = effectiveAt;
@@ -184,6 +199,8 @@ export async function updateStatus(req: Request, jobId: string, input: StatusUpd
         if (!stillBusy) await tx.vehicle.update({ where: { id: updated.vehicleId }, data: { status: 'AVAILABLE' } });
       }
       await tx.gpsTrackingSession.updateMany({ where: { jobId, status: 'ACTIVE' }, data: { status: 'ENDED', endedAt: now, endReason: 'JOB_CANCELLED' } });
+      // Fix 03: a cancelled job frees its vehicle slots on the booking calendar.
+      await tx.vehicleSlotBooking.updateMany({ where: { jobId, releasedAt: null }, data: { releasedAt: now, releaseReason: 'CANCELLED' } });
     }
     await audit(tx, req, 'STATUS_CHANGE', 'moving_job', jobId, { status: from }, { status: to });
     return { job: updated, replayed: false };

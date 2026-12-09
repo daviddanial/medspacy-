@@ -2,7 +2,7 @@ import { prisma } from '../../lib/prisma.js';
 
 /** Defaults are seeded; this map is the fallback + documentation of every setting key. */
 export const SETTING_DEFAULTS = {
-  'company.name': '{{COMPANY_NAME}}',
+  'company.name': 'Bet Movers & Packers',
   'company.logo_storage_key': 'branding/logo.png',
   'company.tin': null as string | null,
   'company.address': '',
@@ -17,6 +17,8 @@ export const SETTING_DEFAULTS = {
   'finance.expense_approval_required': true,
   'jobs.completion_requires_approval': true,
   'jobs.default_duration_hours': 6,
+  'jobs.auto_close_enabled': true, // Fix 08: close past days automatically
+  'jobs.auto_close_grace_hours': 0, // hours after midnight before a past day is closed
   'gps.phone_interval_seconds': 15,
   'gps.phone_distance_filter_m': 25,
   'gps.live_threshold_seconds': 120, // fresher than this => LIVE

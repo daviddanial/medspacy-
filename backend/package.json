@@ -2,9 +2,11 @@
   "name": "moving-ops-api",
   "version": "1.0.0",
   "private": true,
-  "description": "{{COMPANY_NAME}} — Moving & Packing Management API",
+  "description": "{{COMPANY_NAME}} \u2014 Moving & Packing Management API",
   "type": "module",
-  "engines": { "node": ">=20.11" },
+  "engines": {
+    "node": ">=20.11"
+  },
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc -p tsconfig.json",
@@ -31,6 +33,7 @@
     "express-rate-limit": "^7.5.0",
     "helmet": "^8.0.0",
     "jsonwebtoken": "^9.0.2",
+    "leaflet": "^1.9.4",
     "multer": "^2.0.2",
     "node-cron": "^3.0.3",
     "pdfmake": "^0.2.15",
@@ -57,5 +60,7 @@
     "typescript": "^5.7.2",
     "vitest": "^2.1.8"
   },
-  "prisma": { "seed": "tsx prisma/seed.ts" }
+  "prisma": {
+    "seed": "tsx prisma/seed.ts"
+  }
 }

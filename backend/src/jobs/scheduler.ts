@@ -5,6 +5,7 @@ import { addisDayRange, addisToday } from '../lib/business-time.js';
 import { getSetting } from '../modules/settings/settings.service.js';
 import { notify } from '../modules/notifications/notification.service.js';
 import { dailyClosing } from '../modules/reports/reports.service.js';
+import { runAutoClose } from '../modules/jobs/auto-close.service.js';
 
 const TZ = 'Africa/Addis_Ababa';
 const safe = (name: string, fn: () => Promise<void>) => async () => {
@@ -13,6 +14,16 @@ const safe = (name: string, fn: () => Promise<void>) => async () => {
 
 /** Single-instance scheduler. If the API is scaled horizontally, guard each job with pg_try_advisory_lock. */
 export function startScheduler() {
+  // Fix 08: every 30 min (and once at start-up) close past days: not started → cancelled,
+  // started / awaiting confirmation → completed. Idempotent, so a restart or a second run is harmless.
+  const autoClose = safe('auto-close', async () => {
+    const r = await runAutoClose();
+    const n = r.cancelledAppointments.length + r.cancelledJobs.length + r.completedJobs.length + r.confirmedJobs.length;
+    if (n) logger.info({ autoClose: r }, 'Past days closed automatically');
+  });
+  cron.schedule('*/30 * * * *', autoClose, { timezone: TZ });
+  void autoClose();
+
   // Every 15 min: appointment reminders (default 24h before).
   cron.schedule('*/15 * * * *', safe('reminders', async () => {
     const hours = await getSetting<number>('notifications.reminder_hours_before', 24);

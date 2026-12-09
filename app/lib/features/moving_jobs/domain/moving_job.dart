@@ -30,6 +30,7 @@ class MovingJob {
     required this.destination,
     required this.status,
     required this.crew,
+    this.vehicleId,
     this.vehicleLabel,
     this.agreedPrice,
     this.outstanding,
@@ -47,6 +48,7 @@ class MovingJob {
   final Place destination;
   final JobStatus status;
   final List<CrewMember> crew;
+  final String? vehicleId;
   final String? vehicleLabel;
   final Money? agreedPrice; // null for roles without price permission (server omits it)
   final Money? outstanding;
@@ -60,7 +62,7 @@ class MovingJob {
   MovingJob copyWith({JobStatus? status}) => MovingJob(
         id: id, number: number, customerName: customerName, customerPhone: customerPhone,
         scheduledStart: scheduledStart, pickup: pickup, destination: destination,
-        status: status ?? this.status, crew: crew, vehicleLabel: vehicleLabel,
+        status: status ?? this.status, crew: crew, vehicleId: vehicleId, vehicleLabel: vehicleLabel,
         agreedPrice: agreedPrice, outstanding: outstanding, completedAt: completedAt, version: version,
         myAssignmentStatus: myAssignmentStatus,
       );

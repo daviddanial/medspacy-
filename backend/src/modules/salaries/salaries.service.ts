@@ -68,12 +68,12 @@ export async function paySalary(req: Request, salaryRecordId: string, input: { a
     if (!rec) throw NotFound('Salary record');
     const newPaid = money(rec.amountPaid).plus(money(input.amount));
     if (newPaid.gt(money(rec.netPayable))) throw Conflict('SALARY_OVERPAYMENT', 'Payment exceeds net payable');
-    await tx.salaryPayment.create({ data: { salaryRecordId, amount: input.amount, paidAt: new Date(input.paidAt), method: input.method, reference: input.reference, paidById: req.user!.id } });
+    const sp = await tx.salaryPayment.create({ data: { salaryRecordId, amount: input.amount, paidAt: new Date(input.paidAt), method: input.method, reference: input.reference, paidById: req.user!.id } });
     const updated = await tx.salaryRecord.update({
       where: { id: salaryRecordId },
       data: { amountPaid: toMoneyString(newPaid), status: salaryStatus(rec.netPayable.toString(), toMoneyString(newPaid)) },
     });
     await audit(tx, req, 'PAY', 'salary_record', rec.id, { amountPaid: rec.amountPaid }, { amountPaid: updated.amountPaid });
-    return { ...updated, outstanding: toMoneyString(money(updated.netPayable).minus(newPaid)) };
+    return { ...updated, salaryPaymentId: sp.id, outstanding: toMoneyString(money(updated.netPayable).minus(newPaid)) }; // Fix 07: id for the receipt photo
   });
 }

@@ -46,6 +46,30 @@ class GeoSearchResult {
 }
 
 abstract interface class GeoRepository {
-  /// Address search through the backend proxy (never a key in the app). Empty list when unavailable.
+  /// Address search through the backend proxy (never a key in the app).
+  /// Fix 08: throws an AppFailure (e.g. "place search is not set up") instead of failing silently.
   Future<List<GeoSearchResult>> search(String query, {double? nearLat, double? nearLng});
+  /// Fix 08: a pasted short map link (maps.app.goo.gl/…) → the pin it points to (server follows it).
+  Future<GeoSearchResult> resolve(String text, {double? nearLat, double? nearLng});
+  /// Fix 15: the address at a pin (server → OpenStreetMap). null = no address known there.
+  Future<GeoSearchResult?> reverse(double lat, double lng);
 }
+
+/// Fix 15 — "Edna Mall, Cameroon Street, Bole, Addis Ababa, 1000, Ethiopia" → "Edna Mall, Cameroon Street, Bole".
+/// Drops the country and postcodes, repeated parts, and keeps the first three. null when nothing useful is left.
+String? shortAddress(String? label, {int parts = 3}) {
+  if (label == null) return null;
+  final out = <String>[];
+  for (final raw in label.split(',')) {
+    final x = raw.trim();
+    if (x.isEmpty || RegExp(r'^\d+$').hasMatch(x) || const {'Ethiopia', 'ኢትዮጵያ'}.contains(x)) continue;
+    if (out.isNotEmpty && out.last.toLowerCase() == x.toLowerCase()) continue;
+    out.add(x);
+    if (out.length == parts) break;
+  }
+  final s = out.join(', ');
+  return s.length < 3 ? null : s;
+}
+
+/// Fix 15 — what goes in the Address box when no street address is known: the pin itself.
+String pinAddress(double lat, double lng) => 'Pin ${lat.toStringAsFixed(5)}, ${lng.toStringAsFixed(5)}';

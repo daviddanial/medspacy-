@@ -5,6 +5,8 @@ import '../../../core/api/api_exception.dart';
 import '../../../core/backend/providers.dart';
 import '../../../core/config/branding.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../../core/widgets/action_buttons.dart';
+import '../../../core/motion/motion.dart';
 
 class LoginScreen extends ConsumerStatefulWidget {
   const LoginScreen({super.key});
@@ -53,7 +55,23 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                 TextField(controller: _pass, obscureText: true, decoration: InputDecoration(labelText: l.password, border: const OutlineInputBorder()), onSubmitted: (_) => _submit()),
                 if (_error != null) Padding(padding: const EdgeInsets.only(top: 12), child: Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error))),
                 const SizedBox(height: 20),
-                SizedBox(width: double.infinity, height: 48, child: FilledButton(onPressed: _busy ? null : _submit, child: _busy ? const CircularProgressIndicator() : Text(l.login))),
+                SizedBox(
+                  width: double.infinity,
+                  height: 48,
+                  // Fix 17: presses in; the label turns into a small spinner (the full-size one was cramped)
+                  child: Pressable(
+                    enabled: !_busy,
+                    child: FilledButton(
+                      onPressed: _busy ? null : _submit,
+                      child: AnimatedSwitcher(
+                        duration: Motion.fast,
+                        child: _busy
+                            ? const SizedBox.square(key: ValueKey('busy'), dimension: 22, child: CircularProgressIndicator(strokeWidth: 2.5))
+                            : Text(l.login, key: const ValueKey('idle')),
+                      ),
+                    ),
+                  ),
+                ),
               ]),
             ),
           ),

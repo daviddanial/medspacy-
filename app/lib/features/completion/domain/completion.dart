@@ -35,6 +35,7 @@ const flagText = {
   'STALE_GPS_FIX': 'GPS fix was old',
   'MOCK_LOCATION': 'Fake-location app detected',
   'LEGACY_SUBMISSION': 'Finished in the old app — no location evidence',
+  'STEPS_SKIPPED': 'Driver finished before marking "Arrived at destination"',
 };
 
 List<ConfirmationMethod> methodsWithoutNote(List<String> flags) => flags.isEmpty

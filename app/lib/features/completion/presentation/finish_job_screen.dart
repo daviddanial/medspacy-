@@ -7,6 +7,9 @@ import 'package:latlong2/latlong.dart';
 import '../../../core/backend/providers.dart';
 import '../../../core/geo/geo.dart';
 import '../../moving_jobs/domain/moving_job.dart';
+import '../../../core/widgets/action_buttons.dart';
+import '../../../core/theme/app_theme.dart';
+import '../../../core/feedback/feedback.dart';
 
 /// DRIVER — "Finish job".
 /// 1. takes a fresh GPS fix (up to 20 s, shows accuracy);
@@ -74,11 +77,12 @@ class _FinishJobScreenState extends ConsumerState<FinishJobScreen> {
   double? get _distance => _pin == null || _dest == null ? null : distanceMeters(_pin!.latitude, _pin!.longitude, _dest!.latitude, _dest!.longitude);
   bool get _far => (_distance ?? 0) > widget.destinationRadiusM;
 
-  Future<void> _submit() async {
-    if (_pin == null) return;
+  /// True when sent (the screen then closes). Fix 17: called by the slide.
+  Future<bool> _submit() async {
+    if (_pin == null) return false;
     if (_far && _note.text.trim().length < 5) {
       setState(() => _error = 'You are ${formatDistance(_distance!)} from the destination. Explain why in the note.');
-      return;
+      return false;
     }
     setState(() => _sending = true);
     final f = _fix;
@@ -88,9 +92,10 @@ class _FinishJobScreenState extends ConsumerState<FinishJobScreen> {
           gpsFix: f == null ? null : (lat: f.latitude, lng: f.longitude, accuracyM: f.accuracy, at: f.timestamp, isMock: f.isMocked),
           recipientName: _recipient.text.trim(), note: _note.text.trim(),
         );
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Sent. The dispatcher will confirm the completion.')));
+    if (!mounted) return true;
+    context.feedback.showSuccess('Sent. The dispatcher will confirm the completion.');
     Navigator.of(context).pop(true);
+    return true;
   }
 
   @override
@@ -137,15 +142,31 @@ class _FinishJobScreenState extends ConsumerState<FinishJobScreen> {
             child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
               if (_fix != null) Text('GPS accuracy ±${_fix!.accuracy.round()} m${_moved ? ' · pin moved by hand' : ''}', style: Theme.of(context).textTheme.bodySmall),
               if (_distance != null)
-                Text(_far ? '⚠ ${formatDistance(_distance!)} from the destination' : '✓ At the destination (${formatDistance(_distance!)})',
-                    style: TextStyle(fontWeight: FontWeight.w600, color: _far ? Colors.orange.shade900 : Colors.green.shade800)),
+                Row(children: [
+                  // Fix 12: icons, not ⚠ / ✓ characters (the web app would need an extra font from Google)
+                  Icon(_far ? Icons.warning_amber_rounded : Icons.check_circle_outline, size: 18, color: _far ? Colors.orange.shade900 : Colors.green.shade800),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(_far ? '${formatDistance(_distance!)} from the destination' : 'At the destination (${formatDistance(_distance!)})',
+                        style: TextStyle(fontWeight: FontWeight.w600, color: _far ? Colors.orange.shade900 : Colors.green.shade800)),
+                  ),
+                ]),
               const SizedBox(height: 8),
               TextField(controller: _recipient, decoration: const InputDecoration(labelText: 'Received by (name)', border: OutlineInputBorder(), isDense: true)),
               const SizedBox(height: 8),
               TextField(controller: _note, decoration: InputDecoration(labelText: _far ? 'Note (required — why not at the destination?)' : 'Note (optional)', border: const OutlineInputBorder(), isDense: true), maxLines: 2),
               if (_error != null) Padding(padding: const EdgeInsets.only(top: 6), child: Text(_error!, style: TextStyle(color: Theme.of(context).colorScheme.error))),
               const SizedBox(height: 8),
-              FilledButton.icon(onPressed: _pin == null || _sending ? null : _submit, icon: const Icon(Icons.task_alt), label: const Text('Submit completion')),
+              // Fix 17: slide to send — the last step of a job cannot be sent by a stray tap
+              SlideToConfirm(
+                key: const Key('submit-completion'),
+                label: 'Send completion',
+                icon: Icons.task_alt,
+                color: context.brand.income,
+                onColor: context.brand.onIncome,
+                enabled: _pin != null && !_sending,
+                onConfirm: _submit,
+              ),
             ]),
           ),
         ),

@@ -47,6 +47,14 @@ class RestDashboardRepository implements DashboardRepository {
       completedYesterday: _counter(done['yesterday']),
       vehiclesLive: gps['vehiclesLive'] as int,
       inProgressWithoutGps: gps['inProgressWithoutGps'] as int,
+      withoutGpsJobs: [
+        for (final m in ((gps['withoutGpsJobs'] as List?) ?? const []).cast<Map<String, dynamic>>())
+          GpsProblem(
+            jobId: m['jobId'] as String, number: m['number'] as String, customer: (m['customer'] as String?) ?? '', reason: m['reason'] as String,
+            driver: m['driver'] as String?, stopReason: m['stopReason'] as String?, minutesSincePosition: m['minutesSincePosition'] as int?,
+            vehicle: m['vehicle'] == null ? null : '${(m['vehicle'] as Map)['registrationNumber']} · ${(m['vehicle'] as Map)['name']}',
+          ),
+      ],
     );
     final f = (d['finance'] as Map?)?.cast<String, dynamic>();
     if (f == null) return DashboardSummary(operations: operations);

@@ -8,7 +8,10 @@ import { P } from '../../middleware/permissions.js';
 import { notify } from '../notifications/notification.service.js';
 import { evaluateEvidence, confirmationProblem, methodsWithoutNote, type ConfirmInput, type EvidenceFlag } from './completion-evidence.js';
 
-const FIELD_FINISH_FROM = ['ARRIVED_AT_DESTINATION', 'UNLOADING'] as const;
+// Fix 09: the driver can finish from ANY started step (owner: "the driver has no option to say he
+// finished"). Finishing before "Arrived at destination" adds the STEPS_SKIPPED flag for the dispatcher.
+const FIELD_FINISH_FROM = ['TEAM_EN_ROUTE', 'ARRIVED_AT_PICKUP', 'PACKING', 'LOADING', 'IN_TRANSIT', 'ARRIVED_AT_DESTINATION', 'UNLOADING'] as const;
+const NORMAL_FINISH_FROM = ['ARRIVED_AT_DESTINATION', 'UNLOADING'];
 
 export interface SubmitCompletionInput {
   operationId: string;
@@ -54,6 +57,8 @@ export async function submitCompletion(req: Request, jobId: string, input: Submi
       destination: dest?.latitude != null && dest.longitude != null ? { lat: Number(dest.latitude), lng: Number(dest.longitude), radiusM: dest.geofenceRadiusM } : null,
       submittedAt,
     });
+    const finishFrom = ['PACKING_ONLY', 'LABOR_ONLY'].includes(job.serviceType) ? [...NORMAL_FINISH_FROM, 'ARRIVED_AT_PICKUP', 'PACKING'] : NORMAL_FINISH_FROM;
+    if (!finishFrom.includes(job.status)) evidence.flags.push('STEPS_SKIPPED');
 
     const completion = await tx.jobCompletion.create({
       data: {

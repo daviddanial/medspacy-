@@ -5,6 +5,7 @@ import 'package:latlong2/latlong.dart';
 
 import '../../../core/api/api_exception.dart';
 import '../../../core/backend/providers.dart';
+import '../../../core/widgets/friendly_error.dart';
 import '../../../core/widgets/dual_date_text.dart';
 import '../../locations/domain/picked_location.dart';
 import '../../locations/presentation/location_field.dart';
@@ -51,16 +52,49 @@ final appointmentsProvider = FutureProvider.autoDispose<List<AppointmentView>>((
   return r.data!.cast<Map<String, dynamic>>().map(AppointmentView.fromJson).toList();
 });
 
-class AppointmentsScreen extends ConsumerWidget {
-  const AppointmentsScreen({super.key});
+class AppointmentsScreen extends ConsumerStatefulWidget {
+  const AppointmentsScreen({super.key, this.startNew = false, this.initialVehicleId, this.initialDate, this.initialParts = const []});
+  final bool startNew;
+  final String? initialVehicleId;
+  final DateTime? initialDate;
+  final List<String> initialParts;
 
-  Future<void> _logout(WidgetRef ref) async {
+  @override
+  ConsumerState<AppointmentsScreen> createState() => _AppointmentsScreenState();
+}
+
+class _AppointmentsScreenState extends ConsumerState<AppointmentsScreen> {
+  bool _opened = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.startNew) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && !_opened) {
+          _opened = true;
+          _newAppointment();
+        }
+      });
+    }
+  }
+
+  void _newAppointment() => showDialog<void>(
+        context: context,
+        builder: (_) => _NewAppointmentDialog(
+          vehicleId: widget.initialVehicleId,
+          date: widget.initialDate,
+          parts: widget.initialParts,
+        ),
+      );
+
+  Future<void> _logout() async {
     await ref.read(authRepositoryProvider).logout();
     ref.read(sessionProvider.notifier).state = null;
   }
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final rows = ref.watch(appointmentsProvider);
     return Scaffold(
       appBar: AppBar(
@@ -68,7 +102,7 @@ class AppointmentsScreen extends ConsumerWidget {
         actions: [
           PopupMenuButton<String>(
             tooltip: 'Account menu',
-            onSelected: (v) { if (v == 'logout') _logout(ref); },
+            onSelected: (v) { if (v == 'logout') _logout(); },
             itemBuilder: (_) => const [
               PopupMenuItem(value: 'logout', child: ListTile(leading: Icon(Icons.logout), title: Text('Sign out'))),
             ],
@@ -76,7 +110,7 @@ class AppointmentsScreen extends ConsumerWidget {
         ],
       ),
       floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => showDialog<void>(context: context, builder: (_) => const _NewAppointmentDialog()),
+        onPressed: _newAppointment,
         icon: const Icon(Icons.event_available),
         label: const Text('New appointment'),
       ),
@@ -84,7 +118,7 @@ class AppointmentsScreen extends ConsumerWidget {
         onRefresh: () => ref.refresh(appointmentsProvider.future),
         child: rows.when(
           loading: () => const Center(child: CircularProgressIndicator()),
-          error: (e, _) => ListView(children: [Padding(padding: const EdgeInsets.all(24), child: Text('$e'))]),
+          error: (e, _) => ListView(children: [Padding(padding: const EdgeInsets.all(24), child: FriendlyError(e, onRetry: () => ref.invalidate(appointmentsProvider)))]),
           data: (list) => list.isEmpty
               ? ListView(children: const [Padding(padding: EdgeInsets.all(32), child: Center(child: Text('No appointments yet.')))])
               : ListView.separated(
@@ -138,10 +172,16 @@ class _AppointmentCard extends ConsumerWidget {
         },
       );
       if (driverId == null) return;
-      final job = await ref.read(apiClientProvider).dio.post<Map<String, dynamic>>('/appointments/${appointment.id}/confirm', data: {'driverEmployeeId': driverId});
+      final dio = ref.read(apiClientProvider).dio;
+      final job = await dio.post<Map<String, dynamic>>('/jobs/from-appointment/${appointment.id}', data: const {});
+      final jobId = job.data!['id'] as String;
+      await dio.post<void>('/jobs/$jobId/assignments', data: {
+        'crew': [{'employeeId': driverId, 'role': 'DRIVER'}],
+      });
+      final driverName = drivers.firstWhere((d) => d['id'] == driverId)['fullName'];
       ref.invalidate(appointmentsProvider);
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Confirmed — ${job.data!['jobNumber']} sent to ${job.data!['driver']}')));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Confirmed — ${job.data!['number']} sent to $driverName')));
       }
     } on AppFailure catch (e) {
       if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message)));
@@ -184,7 +224,10 @@ class _AppointmentCard extends ConsumerWidget {
 }
 
 class _NewAppointmentDialog extends ConsumerStatefulWidget {
-  const _NewAppointmentDialog();
+  const _NewAppointmentDialog({this.vehicleId, this.date, this.parts = const []});
+  final String? vehicleId;
+  final DateTime? date;
+  final List<String> parts;
 
   @override
   ConsumerState<_NewAppointmentDialog> createState() => _NewAppointmentDialogState();
@@ -197,10 +240,12 @@ class _NewAppointmentDialogState extends ConsumerState<_NewAppointmentDialog> {
   final _price = TextEditingController(text: '15000.00');
   PickedLocation? _pickupPin;
   PickedLocation? _destinationPin;
-  DateTime _date = DateTime.now().add(const Duration(days: 1));
+  late DateTime _date = widget.date ?? DateTime.now().add(const Duration(days: 1));
   TimeOfDay _time = const TimeOfDay(hour: 9, minute: 0);
   bool _busy = false;
   String? _error;
+
+  bool get _slotBooking => widget.vehicleId != null && widget.parts.isNotEmpty;
 
   @override
   void dispose() {
@@ -230,9 +275,13 @@ class _NewAppointmentDialogState extends ConsumerState<_NewAppointmentDialog> {
         'leadSource': 'WALK_IN',
       });
       final start = DateTime(_date.year, _date.month, _date.day, _time.hour, _time.minute);
+      final slotDate = '${_date.year.toString().padLeft(4, '0')}-${_date.month.toString().padLeft(2, '0')}-${_date.day.toString().padLeft(2, '0')}';
       await dio.post<Map<String, dynamic>>('/appointments', data: {
         'customerId': customer.data!['id'],
-        'when': {'scheduledStart': start.toUtc().toIso8601String()},
+        if (_slotBooking)
+          'slot': {'vehicleId': widget.vehicleId, 'date': slotDate, 'parts': widget.parts, 'days': 1}
+        else
+          'when': {'scheduledStart': start.toUtc().toIso8601String()},
         'pickup': _pickupPin!.toApi(),
         'destination': _destinationPin!.toApi(),
         'estimatedPrice': _price.text.trim(),
@@ -261,9 +310,15 @@ class _NewAppointmentDialogState extends ConsumerState<_NewAppointmentDialog> {
           const SizedBox(height: 8),
           Row(children: [
             Expanded(child: OutlinedButton.icon(onPressed: _busy ? null : _pickDate, icon: const Icon(Icons.calendar_month), label: Text('${_date.year}-${_date.month.toString().padLeft(2, '0')}-${_date.day.toString().padLeft(2, '0')}'))),
-            const SizedBox(width: 8),
-            Expanded(child: OutlinedButton.icon(onPressed: _busy ? null : _pickTime, icon: const Icon(Icons.schedule), label: Text(_time.format(context)))),
+            if (!_slotBooking) ...[
+              const SizedBox(width: 8),
+              Expanded(child: OutlinedButton.icon(onPressed: _busy ? null : _pickTime, icon: const Icon(Icons.schedule), label: Text(_time.format(context)))),
+            ],
           ]),
+          if (_slotBooking) Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: Text('Truck slot: ${widget.parts.join(' + ')}', style: Theme.of(context).textTheme.bodySmall),
+          ),
           LocationField(label: 'Pickup — address and map pin', onChanged: (v) => _pickupPin = v, otherEnd: () => _destinationPin == null ? null : LatLng(_destinationPin!.lat, _destinationPin!.lng)),
           LocationField(label: 'Destination — address and map pin', onChanged: (v) => _destinationPin = v, otherEnd: () => _pickupPin == null ? null : LatLng(_pickupPin!.lat, _pickupPin!.lng)),
           TextFormField(controller: _price, decoration: const InputDecoration(labelText: 'Estimated price (ETB)'), keyboardType: const TextInputType.numberWithOptions(decimal: true), validator: (v) => RegExp(r'^\d+(\.\d{1,2})?$').hasMatch((v ?? '').trim()) ? null : 'Invalid price'),

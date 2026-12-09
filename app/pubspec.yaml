@@ -1,7 +1,7 @@
 name: moving_ops
-description: "{{COMPANY_NAME}} — Moving & Packing Management (Android)"
+description: "Bet Movers & Packers — Moving & Packing Management (Android + web app for iPhone)"
 publish_to: "none"
-version: 1.5.0+6
+version: 1.18.0+19
 
 environment:
   sdk: ">=3.5.0 <4.0.0"
@@ -28,6 +28,12 @@ dependencies:
   uuid: ^4.5.1
   url_launcher: ^6.3.1
   image_picker: ^1.1.2
+  # Fix 12: web app (iPhone / any browser)
+  sqflite_common_ffi_web: ^1.3.2 # the outbox's SQLite in the browser (web/sqlite3.wasm)
+  web: ^1.1.2 # screen wake lock while sharing location from the web app
+  # Fix 17: motion and buttons
+  flutter_animate: ^4.5.2 # gentle appear / pop-in / shimmer effects (Flutter Favorite, BSD-3)
+  action_slider: ^0.7.0 # slide-to-confirm for the driver's Accept / Start / Finish (BSD-3)
   # Optional when moving to Freezed/JSON codegen (see MASTER_PROMPT §16):
   # freezed_annotation, json_annotation  (+ build_runner, freezed, json_serializable in dev)
 
@@ -36,6 +42,7 @@ dev_dependencies:
     sdk: flutter
   flutter_lints: ^5.0.0
   mocktail: ^1.0.4
+  sqflite_common_ffi: ^2.4.7 # Fix 11: the outbox is tested on a real (in-memory) SQLite
 
 flutter:
   uses-material-design: true
@@ -47,4 +54,10 @@ flutter:
       fonts:
         - asset: assets/fonts/NotoSansEthiopic-Regular.ttf
         - asset: assets/fonts/NotoSansEthiopic-Bold.ttf
+          weight: 700
+    # Fix 12: bundled for the web app (no download from Google's font servers)
+    - family: NotoSans
+      fonts:
+        - asset: assets/fonts/NotoSans-Regular.ttf
+        - asset: assets/fonts/NotoSans-Bold.ttf
           weight: 700

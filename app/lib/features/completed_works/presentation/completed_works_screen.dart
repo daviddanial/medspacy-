@@ -6,6 +6,8 @@ import '../../../core/backend/providers.dart';
 import '../../../core/calendar/ethiopian_date.dart';
 import '../../moving_jobs/domain/moving_job.dart';
 import 'completion_color.dart';
+import '../../../core/widgets/friendly_error.dart';
+import '../../../core/motion/motion.dart';
 
 final _completedQuery = StateProvider.autoDispose<String>((_) => '');
 final completedProvider = FutureProvider.autoDispose<List<CompletedGroup>>((ref) {
@@ -34,8 +36,8 @@ class CompletedWorksScreen extends ConsumerWidget {
         ),
         Expanded(
           child: async.when(
-            loading: () => const Center(child: CircularProgressIndicator()),
-            error: (e, _) => Center(child: Text('$e')),
+            loading: () => const SingleChildScrollView(physics: NeverScrollableScrollPhysics(), child: SkeletonList()),
+            error: (e, _) => Center(child: FriendlyError(e, onRetry: () => ref.invalidate(completedProvider))),
             data: (groups) => ListView.builder(
               itemCount: groups.length,
               itemBuilder: (context, i) {
@@ -43,7 +45,7 @@ class CompletedWorksScreen extends ConsumerWidget {
                 final et = EthiopianDate.fromGregorian(g.date);
                 return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
                   Container(
-                    color: const Color(0xFFF5F7FA),
+                    color: Theme.of(context).colorScheme.surfaceContainerLow, // theme-derived (Fix 02: no hex in widgets)
                     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
                     child: Text('${et.format(locale: locale)}  ·  ${g.date.toIso8601String().substring(0, 10)}  (${g.jobs.length})', style: const TextStyle(fontWeight: FontWeight.w700)),
                   ),

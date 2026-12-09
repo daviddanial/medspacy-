@@ -8,6 +8,9 @@ import '../../../core/api/api_exception.dart';
 import '../../../core/backend/providers.dart';
 import '../../../core/geo/geo.dart';
 import '../domain/completion.dart';
+import '../../../core/widgets/friendly_error.dart';
+import '../../../core/widgets/action_buttons.dart';
+import '../../../core/feedback/feedback.dart';
 
 final pendingCompletionsProvider = FutureProvider.autoDispose<List<PendingCompletion>>((ref) => ref.watch(completionRepositoryProvider).pending());
 
@@ -24,7 +27,7 @@ class CompletionQueueScreen extends ConsumerWidget {
         onRefresh: () => ref.refresh(pendingCompletionsProvider.future),
         child: q.when(
           loading: () => const Center(child: CircularProgressIndicator()),
-          error: (e, _) => ListView(children: [Padding(padding: const EdgeInsets.all(24), child: Text('$e'))]),
+          error: (e, _) => ListView(children: [FriendlyError(e, onRetry: () => ref.invalidate(pendingCompletionsProvider))]),
           data: (items) => items.isEmpty
               ? ListView(children: const [Padding(padding: EdgeInsets.all(24), child: Text('Nothing to confirm.'))])
               : ListView.separated(
@@ -105,17 +108,37 @@ class _ConfirmCompletionScreenState extends ConsumerState<ConfirmCompletionScree
 
   Future<void> _reject() async {
     final reason = TextEditingController();
+    // Fix 18: "Reject" stays off until the reason is long enough. Before, pressing it with a short
+    // reason closed the dialog and nothing happened, and a failed send was not shown at all.
     final ok = await showDialog<bool>(
       context: context,
-      builder: (c) => AlertDialog(
-        title: const Text('Send back to driver'),
-        content: TextField(controller: reason, decoration: const InputDecoration(labelText: 'Reason (the driver sees this)'), maxLines: 2),
-        actions: [TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('Cancel')), FilledButton(onPressed: () => Navigator.pop(c, reason.text.trim().length >= 5), child: const Text('Reject'))],
+      builder: (c) => StatefulBuilder(
+        builder: (c, setState) => ConfirmDialog(
+          title: 'Send back to driver?',
+          kind: ConfirmKind.warning,
+          icon: Icons.assignment_return_outlined,
+          confirmLabel: 'Reject',
+          confirmKey: const Key('reject-ok'),
+          canConfirm: reason.text.trim().length >= 5,
+          body: TextField(
+            key: const Key('reject-reason'),
+            controller: reason,
+            onChanged: (_) => setState(() {}),
+            decoration: const InputDecoration(labelText: 'Reason (the driver sees this)', helperText: 'At least 5 letters', border: OutlineInputBorder()),
+            maxLines: 2,
+          ),
+        ),
       ),
     );
-    if (ok != true) return;
-    await ref.read(completionRepositoryProvider).reject(widget.item.jobId, reason.text.trim());
-    if (mounted) Navigator.of(context).pop(true);
+    if (ok != true || !mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await withProgress(context, 'Sending back to the driver…', () => ref.read(completionRepositoryProvider).reject(widget.item.jobId, reason.text.trim()));
+      messenger.showSuccess('${widget.item.jobNumber} was sent back to the driver');
+      if (mounted) Navigator.of(context).pop(true);
+    } catch (e) {
+      messenger.showError(e is AppFailure ? e : mapDioError(e));
+    }
   }
 
   @override
@@ -187,7 +210,7 @@ class _ConfirmCompletionScreenState extends ConsumerState<ConfirmCompletionScree
             Row(children: [
               OutlinedButton(onPressed: _busy ? null : _reject, child: const Text('Reject')),
               const Spacer(),
-              FilledButton.icon(key: const Key('confirmButton'), onPressed: _busy || _problem != null ? null : _confirm, icon: const Icon(Icons.verified), label: const Text('Confirm completed')),
+              Pressable(enabled: !_busy, child: FilledButton.icon(key: const Key('confirmButton'), onPressed: _busy || _problem != null ? null : _confirm, icon: BusyIcon(busy: _busy, icon: const Icon(Icons.verified)), label: const Text('Confirm completed'))),
             ]),
           ]),
         ),

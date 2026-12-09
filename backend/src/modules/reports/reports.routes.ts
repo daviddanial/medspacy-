@@ -6,8 +6,11 @@ import { P } from '../../middleware/permissions.js';
 import { prisma } from '../../lib/prisma.js';
 import { addisDayRange, addisMonthRange } from '../../lib/business-time.js';
 import * as R from './reports.service.js';
-import { buildFinanceReport } from './finance-report.service.js';
 import { toExcel, toPdf, type TabularReport } from './export.service.js';
+import { periodSummary } from './period-summary.service.js';
+import { breakdown, breakdownEntries } from './breakdown.service.js';
+import { profitLossPeriod } from './pnl-period.service.js';
+import { GRANULARITIES } from './report-period.js';
 
 export const reportsRouter = Router();
 
@@ -58,22 +61,6 @@ reportsRouter.get('/expenses/monthly/:year', fin, async (req, res, next) => {
 reportsRouter.get('/expenses/daily', requireAnyPermission(P.FINANCE_REPORTS_READ, P.EXPENSES_READ_ALL), validate({ query: RangeQuery.extend({ jobId: z.string().uuid().optional() }) }), async (req, res, next) => {
   try { res.json(await R.dailyExpensesReport(resolveRange(req.query as never), (req.query as { jobId?: string }).jobId)); } catch (e) { next(e); }
 });
-
-/** Reports overview: cash income, expenses, category groups, 12-month trend and advances awaiting finalization. */
-reportsRouter.get('/finance', fin, validate({
-  query: z.object({
-    month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional(),
-    groupBy: z.enum(['category', 'subcategory']).default('category'),
-    finalization: z.enum(['ALL', 'FINALIZED', 'UNFINALIZED']).default('ALL'),
-  }),
-}), async (req, res, next) => {
-  try {
-    const q = req.query as { month?: string; groupBy: 'category' | 'subcategory'; finalization: 'ALL' | 'FINALIZED' | 'UNFINALIZED' };
-    const local = new Date(Date.now() + 3 * 3600_000);
-    const month = q.month ?? `${local.getUTCFullYear()}-${String(local.getUTCMonth() + 1).padStart(2, '0')}`;
-    res.json(await buildFinanceReport(month, q.groupBy, q.finalization));
-  } catch (e) { next(e); }
-});
 reportsRouter.get('/receivables/aging', fin, async (_req, res, next) => { try { res.json(await R.arAging()); } catch (e) { next(e); } });
 reportsRouter.get('/cash-flow', fin, validate({ query: RangeQuery }), async (req, res, next) => { try { res.json(await R.cashFlow(resolveRange(req.query as never))); } catch (e) { next(e); } });
 reportsRouter.get('/job-profitability', fin, validate({ query: RangeQuery }), async (req, res, next) => { try { res.json(await R.jobProfitability(resolveRange(req.query as never))); } catch (e) { next(e); } });
@@ -114,3 +101,76 @@ reportsRouter.get('/export/profit-loss', requirePermission(P.FINANCE_REPORTS_EXP
       res.send(buf);
     } catch (e) { next(e); }
   });
+
+/**
+ * Fix 04 — Reports screen: GET /reports/period-summary?granularity=WEEK&date=2026-11-22&calendar=ETHIOPIAN&kind=INCOME
+ * One call returns the period total, categories, the previous period (for % change) and the chart bars
+ * (14 days / 12 weeks / 12 months / 5 years). `date` = any day inside the wanted period (Addis local).
+ */
+reportsRouter.get('/period-summary', fin,
+  validate({ query: z.object({
+    granularity: z.enum(GRANULARITIES).default('MONTH'),
+    calendar: z.enum(['ETHIOPIAN', 'GREGORIAN']).default('ETHIOPIAN'),
+    date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    kind: z.enum(['INCOME', 'EXPENSE']).default('INCOME'),
+    series: z.coerce.number().int().min(1).max(24).optional(),
+  }) }),
+  async (req, res, next) => {
+    try {
+      const q = req.query as unknown as { granularity: (typeof GRANULARITIES)[number]; calendar: 'ETHIOPIAN' | 'GREGORIAN'; date?: string; kind: 'INCOME' | 'EXPENSE'; series?: number };
+      const today = new Date(Date.now() + 3 * 3600_000).toISOString().slice(0, 10);
+      const [year, month, day] = (q.date ?? today).split('-').map(Number) as [number, number, number];
+      res.json(await periodSummary({ granularity: q.granularity, calendar: q.calendar, date: { year, month, day }, kind: q.kind, series: q.series }));
+    } catch (e) { next(e); }
+  });
+
+/**
+ * Fix 05 (B) — the full Profit & Loss statement for any Day / Week / Month / Year (+ previous period + chart).
+ * GET /reports/profit-loss-period?granularity=WEEK&date=2026-11-22&calendar=ETHIOPIAN
+ */
+reportsRouter.get('/profit-loss-period', fin,
+  validate({ query: z.object({
+    granularity: z.enum(GRANULARITIES).default('MONTH'),
+    calendar: z.enum(['ETHIOPIAN', 'GREGORIAN']).default('ETHIOPIAN'),
+    date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    series: z.coerce.number().int().min(1).max(24).optional(),
+  }) }),
+  async (req, res, next) => {
+    try {
+      const q = req.query as unknown as { granularity: (typeof GRANULARITIES)[number]; calendar: 'ETHIOPIAN' | 'GREGORIAN'; date?: string; series?: number };
+      const today = new Date(Date.now() + 3 * 3600_000).toISOString().slice(0, 10);
+      const [year, month, day] = (q.date ?? today).split('-').map(Number) as [number, number, number];
+      res.json(await profitLossPeriod({ granularity: q.granularity, calendar: q.calendar, date: { year, month, day }, series: q.series }));
+    } catch (e) { next(e); }
+  });
+
+/**
+ * Fix 08 (A) — the breakdown cards under the Reports screen (pie by category, subcategory list and
+ * lines). Same query as /period-summary. GET /reports/breakdown?granularity&calendar&date&kind
+ */
+const BreakdownQuery = z.object({
+  granularity: z.enum(GRANULARITIES).default('MONTH'),
+  calendar: z.enum(['ETHIOPIAN', 'GREGORIAN']).default('ETHIOPIAN'),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  kind: z.enum(['INCOME', 'EXPENSE']).default('EXPENSE'),
+  series: z.coerce.number().int().min(1).max(24).optional(),
+});
+const anchor = (date?: string) => {
+  const today = new Date(Date.now() + 3 * 3600_000).toISOString().slice(0, 10);
+  const [year, month, day] = (date ?? today).split('-').map(Number) as [number, number, number];
+  return { year, month, day };
+};
+reportsRouter.get('/breakdown', fin, validate({ query: BreakdownQuery }), async (req, res, next) => {
+  try {
+    const q = req.query as unknown as z.infer<typeof BreakdownQuery>;
+    res.json(await breakdown({ granularity: q.granularity, calendar: q.calendar, date: anchor(q.date), kind: q.kind, series: q.series }));
+  } catch (e) { next(e); }
+});
+
+/** The dated entries behind one subcategory: GET /reports/breakdown/entries?…&category=CREW&subcategory=LABOR */
+reportsRouter.get('/breakdown/entries', fin, validate({ query: BreakdownQuery.extend({ category: z.string().max(40), subcategory: z.string().max(60) }) }), async (req, res, next) => {
+  try {
+    const q = req.query as unknown as z.infer<typeof BreakdownQuery> & { category: string; subcategory: string };
+    res.json(await breakdownEntries({ granularity: q.granularity, calendar: q.calendar, date: anchor(q.date), kind: q.kind, category: q.category, subcategory: q.subcategory }));
+  } catch (e) { next(e); }
+});

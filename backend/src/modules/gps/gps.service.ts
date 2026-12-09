@@ -1,4 +1,5 @@
-import { Prisma } from '@prisma/client';
+import { createHash, randomBytes } from 'node:crypto';
+import { Prisma, type GpsTrackingSession } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
 import { AppError, Conflict, NotFound } from '../../lib/errors.js';
 import { distanceM, isPlausibleJump, signalState } from '../../lib/geo.js';
@@ -21,29 +22,58 @@ export interface PhonePoint {
   recordedAt: string;
 }
 
-/** Driver starts tracking. Requires explicit consent timestamp from the in-app notice. */
+/** Fix 11: the phone's upload token for one GPS session (only its sha256 is stored). */
+const hashUploadToken = (t: string) => createHash('sha256').update(t).digest('hex');
+const OPEN_JOB = ['ASSIGNED', 'CONFIRMED', 'TEAM_EN_ROUTE', 'ARRIVED_AT_PICKUP', 'PACKING', 'LOADING', 'IN_TRANSIT', 'ARRIVED_AT_DESTINATION', 'UNLOADING'];
+/** Late offline points are still accepted this long after the session ended. */
+const LATE_POINTS_MS = 6 * 3600_000;
+
+/**
+ * Driver starts tracking. Requires explicit consent timestamp from the in-app notice.
+ * Fix 11:
+ *  - returns `uploadToken` (once per call; a new call replaces it): the phone sends its points with
+ *    it, so the position keeps arriving when the driver logs out or another user logs in on the phone;
+ *    the token stops working when the session ends (job finished/cancelled, driver stopped) or expires;
+ *  - an ACTIVE session for ANOTHER job is ended first (it used to be reused, so the new job got no track);
+ *  - the session's truck is refreshed from the job (it stayed empty when the job had no truck yet).
+ */
 export async function startSession(user: AuthUser, input: { jobId?: string; vehicleId?: string; consentAt: string }) {
   if (!user.employeeId) throw new AppError(403, 'FORBIDDEN', 'Not an employee account');
   if (input.jobId) {
     const a = await prisma.jobAssignment.findFirst({ where: { jobId: input.jobId, employeeId: user.employeeId, status: { notIn: ['DECLINED', 'REMOVED'] } } });
     if (!a) throw NotFound('Job');
   }
+  const job = input.jobId ? await prisma.movingJob.findUnique({ where: { id: input.jobId }, select: { vehicleId: true, scheduledEnd: true, status: true } }) : null;
+  if (job && !OPEN_JOB.includes(job.status)) throw new AppError(409, 'JOB_CLOSED', 'This job is already finished');
+  const vehicleId = input.vehicleId ?? job?.vehicleId ?? null;
+  const token = randomBytes(32).toString('base64url');
+  // valid until the job's planned end + 12 h (late jobs), at least 24 h from now
+  const expires = new Date(Math.max(Date.now() + 24 * 3600_000, (job?.scheduledEnd?.getTime() ?? 0) + 12 * 3600_000));
+  const tokenData = { uploadTokenHash: hashUploadToken(token), uploadTokenExpiresAt: expires };
+
   const existing = await prisma.gpsTrackingSession.findFirst({ where: { driverId: user.employeeId, status: 'ACTIVE' } });
-  if (existing) return existing; // idempotent
-  const job = input.jobId ? await prisma.movingJob.findUnique({ where: { id: input.jobId }, select: { vehicleId: true } }) : null;
-  return prisma.gpsTrackingSession.create({
-    data: {
-      driverId: user.employeeId, jobId: input.jobId, vehicleId: input.vehicleId ?? job?.vehicleId ?? null,
-      source: 'PHONE', startedAt: new Date(), consentAt: new Date(input.consentAt),
-      intervalSec: await getSetting<number>('gps.phone_interval_seconds', 15),
-    },
-  });
+  let session: GpsTrackingSession;
+  if (existing && (existing.jobId ?? null) === (input.jobId ?? null)) {
+    session = await prisma.gpsTrackingSession.update({ where: { id: existing.id }, data: { ...tokenData, vehicleId: vehicleId ?? existing.vehicleId } });
+  } else {
+    if (existing) await prisma.gpsTrackingSession.update({ where: { id: existing.id }, data: { status: 'ENDED', endedAt: new Date(), endReason: 'NEW_JOB' } });
+    session = await prisma.gpsTrackingSession.create({
+      data: {
+        driverId: user.employeeId, jobId: input.jobId, vehicleId,
+        source: 'PHONE', startedAt: new Date(), consentAt: new Date(input.consentAt),
+        intervalSec: await getSetting<number>('gps.phone_interval_seconds', 15), ...tokenData,
+      },
+    });
+  }
+  const { uploadTokenHash: _h, ...safe } = session;
+  return { ...safe, uploadToken: token };
 }
 
 export async function stopSession(user: AuthUser, sessionId: string, reason: string) {
   const s = await prisma.gpsTrackingSession.findUnique({ where: { id: sessionId } });
   if (!s || s.driverId !== user.employeeId) throw NotFound('Session');
-  return prisma.gpsTrackingSession.update({ where: { id: sessionId }, data: { status: 'ENDED', endedAt: new Date(), endReason: reason } });
+  const { uploadTokenHash: _h, ...ended } = await prisma.gpsTrackingSession.update({ where: { id: sessionId }, data: { status: 'ENDED', endedAt: new Date(), endReason: reason } });
+  return ended;
 }
 
 /**
@@ -53,6 +83,28 @@ export async function stopSession(user: AuthUser, sessionId: string, reason: str
 export async function ingestPhoneBatch(user: AuthUser, sessionId: string, points: PhonePoint[]) {
   const s = await prisma.gpsTrackingSession.findUnique({ where: { id: sessionId } });
   if (!s || s.driverId !== user.employeeId) throw NotFound('Session'); // a driver can only write their own track
+  return ingestForSession(s, points);
+}
+
+/**
+ * Fix 11 — points sent with the session's upload token (no user login needed). Works while the
+ * session is active, and for late offline points up to 6 h after it ended; never after the token expired.
+ */
+export async function ingestWithUploadToken(token: string, points: PhonePoint[]) {
+  const s = token.length >= 40 ? await prisma.gpsTrackingSession.findUnique({ where: { uploadTokenHash: hashUploadToken(token) } }) : null;
+  const now = Date.now();
+  if (!s || !s.uploadTokenExpiresAt || s.uploadTokenExpiresAt.getTime() < now) throw new AppError(401, 'TRACKING_TOKEN_INVALID', 'Location sharing has ended for this job');
+  if (s.status === 'ENDED' && (s.endedAt?.getTime() ?? 0) + LATE_POINTS_MS < now) throw new AppError(410, 'TRACKING_ENDED', 'Location sharing has ended for this job');
+  return { ...(await ingestForSession(s, points)), active: s.status === 'ACTIVE' };
+}
+
+async function ingestForSession(s: GpsTrackingSession, points: PhonePoint[]) {
+  // Fix 11: the truck is the JOB's current truck (it may have been chosen or changed after the
+  // driver started); before, points of a session started without a truck never showed on any map.
+  if (s.jobId) {
+    const j = await prisma.movingJob.findUnique({ where: { id: s.jobId }, select: { vehicleId: true } });
+    if (j?.vehicleId && j.vehicleId !== s.vehicleId) s = await prisma.gpsTrackingSession.update({ where: { id: s.id }, data: { vehicleId: j.vehicleId } });
+  }
   if (s.status === 'ENDED') {
     // Late offline points for an ended session are still accepted if they fall inside it.
     points = points.filter((p) => new Date(p.recordedAt) <= (s.endedAt ?? new Date()));

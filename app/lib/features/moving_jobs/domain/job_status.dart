@@ -32,6 +32,7 @@ enum JobStatus {
 
   /// Next step a FIELD user (driver/supervisor) can trigger from the driver home screen.
   JobStatus? get nextFieldStep => switch (this) {
+        confirmed => teamEnRoute, // Fix 09: an assigned driver may start a confirmed job (no truck chosen yet)
         assigned => teamEnRoute,
         teamEnRoute => arrivedAtPickup,
         arrivedAtPickup => packing,

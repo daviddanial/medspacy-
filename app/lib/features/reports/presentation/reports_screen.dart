@@ -1,318 +1,276 @@
-import 'dart:math' as math;
-
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 
 import '../../../core/backend/providers.dart';
+import '../../../core/calendar/ethiopian_date.dart';
 import '../../../core/money/money.dart';
+import '../../../core/theme/app_theme.dart';
+import '../../../core/widgets/dual_date_picker.dart';
+import '../../booking_calendar/domain/availability.dart' show CalendarMode;
+import '../domain/period_report.dart';
+import 'breakdown_cards.dart';
+import '../../../core/widgets/friendly_error.dart';
 
-class ReportGroup {
-  const ReportGroup({required this.key, required this.label, required this.amount, required this.count});
-  final String key, label, amount;
-  final int count;
-  factory ReportGroup.fromJson(Map<String, dynamic> j) => ReportGroup(key: '${j['key']}', label: '${j['label']}', amount: '${j['amount']}', count: (j['count'] as num?)?.toInt() ?? 0);
-}
-
-class ReportSide {
-  const ReportSide({required this.total, required this.count, required this.groups});
-  final String total;
-  final int count;
-  final List<ReportGroup> groups;
-  factory ReportSide.fromJson(Map<String, dynamic> j) => ReportSide(
-        total: '${j['total']}', count: (j['count'] as num?)?.toInt() ?? 0,
-        groups: ((j['groups'] as List?) ?? const []).cast<Map<String, dynamic>>().map(ReportGroup.fromJson).toList(),
-      );
-}
-
-class TrendPoint {
-  const TrendPoint({required this.label, required this.income, required this.expense});
-  final String label, income, expense;
-  factory TrendPoint.fromJson(Map<String, dynamic> j) => TrendPoint(label: '${j['label']}', income: '${j['income']}', expense: '${j['expense']}');
-}
-
-class AdvanceRow {
-  const AdvanceRow({required this.name, required this.phone, required this.amount, required this.unfinalizedAmount, required this.finalizedAmount, required this.count, required this.unfinalizedCount, required this.jobs, required this.days});
-  final String name;
-  final String? phone, amount, unfinalizedAmount, finalizedAmount;
-  final int count, unfinalizedCount, days;
-  final List<String> jobs;
-  factory AdvanceRow.fromJson(Map<String, dynamic> j) => AdvanceRow(
-        name: '${j['customerName']}', phone: j['phone'] as String?,
-        amount: '${j['amount']}', unfinalizedAmount: '${j['unfinalizedAmount']}', finalizedAmount: '${j['finalizedAmount']}',
-        count: (j['count'] as num?)?.toInt() ?? 0, unfinalizedCount: (j['unfinalizedCount'] as num?)?.toInt() ?? 0,
-        jobs: ((j['jobs'] as List?) ?? const []).cast<String>(), days: (j['daysOutstanding'] as num?)?.toInt() ?? 0,
-      );
-}
-
-class FinanceReport {
-  const FinanceReport({required this.income, required this.expense, required this.trend, required this.advances, required this.advanceTotal, required this.advanceCustomers});
-  final ReportSide income, expense;
-  final List<TrendPoint> trend;
-  final List<AdvanceRow> advances;
-  final String advanceTotal;
-  final int advanceCustomers;
-  factory FinanceReport.fromJson(Map<String, dynamic> j) {
-    final a = (j['advances'] as Map).cast<String, dynamic>();
-    return FinanceReport(
-      income: ReportSide.fromJson((j['income'] as Map).cast<String, dynamic>()),
-      expense: ReportSide.fromJson((j['expense'] as Map).cast<String, dynamic>()),
-      trend: ((j['trend'] as List?) ?? const []).cast<Map<String, dynamic>>().map(TrendPoint.fromJson).toList(),
-      advances: ((a['rows'] as List?) ?? const []).cast<Map<String, dynamic>>().map(AdvanceRow.fromJson).toList(),
-      advanceTotal: '${a['total']}', advanceCustomers: (a['customers'] as num?)?.toInt() ?? 0,
-    );
-  }
-}
-
-final financeReportProvider = FutureProvider.autoDispose.family<FinanceReport, String>((ref, key) async {
-  final parts = key.split('|');
-  final month = parts[0], groupBy = parts[1];
-  final r = await ref.watch(apiClientProvider).dio.get<Map<String, dynamic>>('/reports/finance', queryParameters: {'month': month, 'groupBy': groupBy});
-  return FinanceReport.fromJson(r.data!);
+/// Remembered for the session: the owner usually looks at the same granularity again.
+final reportGranularityProvider = StateProvider<Granularity>((_) => Granularity.month);
+final periodReportProvider = FutureProvider.autoDispose.family<PeriodReport, (ReportQuery, String)>((ref, k) {
+  ref.keepAlive(); // revisiting a period with the arrows is instant
+  return ref.watch(periodReportRepositoryProvider).load(k.$1, locale: k.$2);
 });
 
+/// Fix 04 — Reports with a Day / Week / Month / Year filter on the SAME screen.
+/// Touch a chip to change the period size; ‹ › (or swipe the header) moves one period; tap a bar
+/// in the chart to jump to that day/week/month; tap the title to pick a date.
 class ReportsScreen extends ConsumerStatefulWidget {
-  const ReportsScreen({super.key});
+  const ReportsScreen({super.key, this.today, this.calendar = ReportCalendar.gregorian, this.initialKind = ReportKind.income});
+  final DateTime? today;
+  final ReportCalendar calendar;
+  final ReportKind initialKind;
+
   @override
   ConsumerState<ReportsScreen> createState() => _ReportsScreenState();
 }
 
 class _ReportsScreenState extends ConsumerState<ReportsScreen> {
-  DateTime _month = DateTime(DateTime.now().year, DateTime.now().month, 1);
-  String _groupBy = 'category';
-  bool _showIncome = false;
-  bool _unfinalizedOnly = true;
+  late ReportQuery _q;
 
-  String get _monthKey => '${_month.year}-${_month.month.toString().padLeft(2, '0')}';
-  String get _providerKey => '$_monthKey|$_groupBy';
-
-  Future<void> _logout() async {
-    await ref.read(authRepositoryProvider).logout();
-    ref.read(sessionProvider.notifier).state = null;
+  @override
+  void initState() {
+    super.initState();
+    final now = widget.today ?? addisLocal(DateTime.now());
+    _q = ReportQuery(granularity: ref.read(reportGranularityProvider), anchor: DateTime.utc(now.year, now.month, now.day), kind: widget.initialKind, calendar: widget.calendar);
   }
 
-  void _shiftMonth(int delta) => setState(() => _month = DateTime(_month.year, _month.month + delta, 1));
+  void _set(ReportQuery q) => setState(() => _q = q);
+  void _move(int n) => _set(_q.copyWith(anchor: shiftAnchor(_q.anchor, _q.granularity, _q.calendar, n)));
+
+  Future<void> _pickDate() async {
+    // Fix 08: a real day calendar (Ethiopian or Gregorian), not only ‹ ›
+    final d = await showDualDatePicker(context, initial: _q.anchor, mode: _q.calendar == ReportCalendar.ethiopian ? CalendarMode.ethiopian : CalendarMode.gregorian, today: widget.today);
+    if (d != null) _set(_q.copyWith(anchor: DateTime.utc(d.year, d.month, d.day)));
+  }
 
   @override
   Widget build(BuildContext context) {
     final locale = Localizations.localeOf(context).languageCode;
-    final async = ref.watch(financeReportProvider(_providerKey));
+    final report = ref.watch(periodReportProvider((_q, locale)));
+    final brand = context.brand;
+    final color = _q.kind == ReportKind.income ? brand.income : brand.expense;
+    final t = Theme.of(context).textTheme;
+
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Reports'),
-        actions: [
-          PopupMenuButton<String>(
-            tooltip: 'Account menu',
-            onSelected: (v) {
-              if (v == 'ledger') context.push('/ledger');
-              if (v == 'logout') _logout();
-            },
-            itemBuilder: (_) => const [
-              PopupMenuItem(value: 'ledger', child: ListTile(leading: Icon(Icons.menu_book), title: Text('Ledger'))),
-              PopupMenuItem(value: 'logout', child: ListTile(leading: Icon(Icons.logout), title: Text('Sign out'))),
-            ],
-          ),
-        ],
-      ),
-      body: async.when(
-        loading: () => const Center(child: CircularProgressIndicator()),
-        error: (e, _) => ListView(children: [Padding(padding: const EdgeInsets.all(24), child: Text('$e'))]),
-        data: (r) => RefreshIndicator(
-          onRefresh: () => ref.refresh(financeReportProvider(_providerKey).future),
-          child: ListView(padding: const EdgeInsets.fromLTRB(14, 8, 14, 96), children: [
-            _monthBar(locale),
-            const SizedBox(height: 10),
-            _controls(),
+      appBar: AppBar(title: const Text('Reports')),
+      body: SafeArea(
+        top: false,
+        child: RefreshIndicator(
+          onRefresh: () async => ref.invalidate(periodReportProvider((_q, locale))),
+          child: ListView(padding: const EdgeInsets.fromLTRB(16, 12, 16, 32), children: [
+            // ---- 1. period size: the filter the owner asked for -------------------------------
+            SegmentedButton<Granularity>(
+              key: const Key('granularity'),
+              showSelectedIcon: false,
+              segments: [for (final g in Granularity.values) ButtonSegment(value: g, label: Text(g.label()))],
+              selected: {_q.granularity},
+              onSelectionChanged: (s) {
+                ref.read(reportGranularityProvider.notifier).state = s.first;
+                _set(_q.copyWith(granularity: s.first)); // keeps the same date: Week of that date, Day of that date…
+              },
+            ),
+            const SizedBox(height: 8),
+            // ---- 2. which period ---------------------------------------------------------------
+            GestureDetector(
+              onHorizontalDragEnd: (d) {
+                final v = d.primaryVelocity ?? 0;
+                if (v < -200) _move(1);
+                if (v > 200) _move(-1);
+              },
+              child: Row(children: [
+                IconButton(key: const Key('prev-period'), icon: const Icon(Icons.chevron_left), onPressed: () => _move(-1)),
+                Expanded(
+                  child: InkWell(
+                    onTap: _pickDate,
+                    borderRadius: BorderRadius.circular(8),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                        Flexible(child: Text(report.valueOrNull?.label ?? '…', key: const Key('period-title'), textAlign: TextAlign.center, style: t.titleMedium?.copyWith(fontWeight: FontWeight.w700))),
+                        const SizedBox(width: 6),
+                        const Icon(Icons.calendar_month, key: Key('pick-day'), size: 20),
+                      ]),
+                    ),
+                  ),
+                ),
+                IconButton(key: const Key('next-period'), icon: const Icon(Icons.chevron_right), onPressed: () => _move(1)),
+              ]),
+            ),
+            const SizedBox(height: 4),
+            // ---- 3. income / expense --------------------------------------------------------------
+            SegmentedButton<ReportKind>(
+              showSelectedIcon: true,
+              segments: const [ButtonSegment(value: ReportKind.expense, label: Text('Expense')), ButtonSegment(value: ReportKind.income, label: Text('Income'))],
+              selected: {_q.kind},
+              onSelectionChanged: (s) => _set(_q.copyWith(kind: s.first)),
+            ),
             const SizedBox(height: 12),
-            _summary(r, locale),
-            const SizedBox(height: 14),
-            _donutCard(r, locale),
-            const SizedBox(height: 14),
-            _trendCard(r, locale),
-            const SizedBox(height: 14),
-            _advancesCard(r, locale),
+            report.when(
+              loading: () => const Padding(padding: EdgeInsets.all(48), child: Center(child: CircularProgressIndicator())),
+              error: (e, _) => FriendlyError(e, onRetry: () => ref.invalidate(periodReportProvider((_q, locale)))),
+              data: (r) => Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                _TotalCard(report: r, kind: _q.kind, granularity: _q.granularity, color: color),
+                const SizedBox(height: 12),
+                _CategoryCard(report: r, kind: _q.kind, color: color),
+                const SizedBox(height: 12),
+                _SeriesCard(report: r, granularity: _q.granularity, onSelect: (p) => _set(_q.copyWith(anchor: p.start))),
+                // Fix 08: category pie · category › subcategory list · subcategory lines (added below, nothing removed)
+                const SizedBox(height: 12),
+                BreakdownSection(query: _q),
+              ]),
+            ),
           ]),
         ),
       ),
     );
   }
+}
 
-  Widget _monthBar(String locale) => Row(children: [
-        IconButton(onPressed: () => _shiftMonth(-1), icon: const Icon(Icons.chevron_left)),
-        Expanded(child: Center(child: Text(_monthLabel(), style: Theme.of(context).textTheme.titleMedium))),
-        IconButton(onPressed: () => _shiftMonth(1), icon: const Icon(Icons.chevron_right)),
-      ]);
+class _TotalCard extends StatelessWidget {
+  const _TotalCard({required this.report, required this.kind, required this.granularity, required this.color});
+  final PeriodReport report;
+  final ReportKind kind;
+  final Granularity granularity;
+  final Color color;
 
-  String _monthLabel() {
-    const names = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-    return '${names[_month.month - 1]} ${_month.year}';
-  }
-
-  Widget _controls() => Row(children: [
-        Expanded(
-          child: SegmentedButton<bool>(
-            segments: const [ButtonSegment(value: false, label: Text('Expense')), ButtonSegment(value: true, label: Text('Income'))],
-            selected: {_showIncome},
-            onSelectionChanged: (v) => setState(() => _showIncome = v.first),
-          ),
-        ),
-        const SizedBox(width: 8),
-        PopupMenuButton<String>(
-          initialValue: _groupBy,
-          tooltip: 'Group by',
-          onSelected: (v) => setState(() => _groupBy = v),
-          itemBuilder: (_) => const [PopupMenuItem(value: 'category', child: Text('By category')), PopupMenuItem(value: 'subcategory', child: Text('By subcategory'))],
-          child: Chip(label: Text(_groupBy == 'category' ? 'Category' : 'Subcategory'), avatar: const Icon(Icons.tune, size: 16)),
-        ),
-      ]);
-
-  Widget _summary(FinanceReport r, String locale) {
-    final side = _showIncome ? r.income : r.expense;
-    final color = _showIncome ? Colors.green.shade800 : Colors.red.shade800;
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).textTheme;
+    final change = report.changePct;
+    final up = change != null && !change.startsWith('-');
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Row(children: [
-          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(_showIncome ? 'Income received' : 'Expenses', style: Theme.of(context).textTheme.titleSmall),
-            const SizedBox(height: 4),
-            Text(Money.parse(side.total).format(locale: locale), style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold, color: color)),
-          ])),
-          Chip(label: Text('${side.count} entries')),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(kind == ReportKind.income ? 'Income received' : 'Expenses', style: t.titleSmall),
+              FittedBox(fit: BoxFit.scaleDown, alignment: Alignment.centerLeft, child: Text(report.total.format(), style: t.headlineSmall?.copyWith(color: color, fontWeight: FontWeight.w800))),
+              Row(key: const Key('change'), children: [
+                if (change != null) Icon(up ? Icons.arrow_upward : Icons.arrow_downward, size: 14), // icon, not a ▲ glyph some fonts lack
+                Flexible(
+                  child: Text(
+                    change == null ? 'No data for ${granularity.previousLabel()}' : '${change.replaceFirst('-', '')}% vs ${granularity.previousLabel()} (${report.previousTotal.format()})',
+                    style: t.bodySmall,
+                  ),
+                ),
+              ]),
+            ]),
+          ),
+          Chip(label: Text('${report.count} ${report.count == 1 ? 'entry' : 'entries'}')),
         ]),
       ),
     );
   }
+}
 
-  Widget _donutCard(FinanceReport r, String locale) {
-    final side = _showIncome ? r.income : r.expense;
-    if (side.groups.isEmpty) return const Card(child: Padding(padding: EdgeInsets.all(24), child: Center(child: Text('No entries for this month.'))));
-    final colors = _palette(side.groups.length);
-    return Card(child: Padding(padding: const EdgeInsets.all(14), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Text(_showIncome ? 'Income by ${_groupBy == 'category' ? 'category' : 'payment type'}' : 'Expenses by ${_groupBy == 'category' ? 'category' : 'group'}', style: Theme.of(context).textTheme.titleMedium),
-      const SizedBox(height: 8),
-      Row(children: [
-        SizedBox(width: 150, height: 150, child: Stack(alignment: Alignment.center, children: [
-          CustomPaint(size: const Size.square(150), painter: _DonutPainter(groups: side.groups, colors: colors)),
-          Column(mainAxisSize: MainAxisSize.min, children: [
-            Text('Total', style: Theme.of(context).textTheme.bodySmall),
-            FittedBox(child: Text(Money.parse(side.total).format(locale: locale), style: const TextStyle(fontWeight: FontWeight.bold))),
-          ]),
-        ])),
-        const SizedBox(width: 12),
-        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          for (var i = 0; i < side.groups.length && i < 6; i++)
-            Padding(padding: const EdgeInsets.symmetric(vertical: 2), child: Row(children: [
-              Container(width: 10, height: 10, color: colors[i]), const SizedBox(width: 6),
-              Expanded(child: Text(side.groups[i].label, overflow: TextOverflow.ellipsis, style: Theme.of(context).textTheme.bodySmall)),
-              Text('${_pct(side.groups[i].amount, side.total)}%', style: Theme.of(context).textTheme.bodySmall),
-            ])),
-        ])),
-      ]),
-      const Divider(height: 24),
-      for (final g in side.groups)
-        Padding(padding: const EdgeInsets.symmetric(vertical: 3), child: Row(children: [
-          Expanded(child: Text('${g.label}  ·  ${g.count} entries')),
-          Text(Money.parse(g.amount).format(locale: locale), style: const TextStyle(fontWeight: FontWeight.w600)),
-        ])),
-    ])));
-  }
+class _CategoryCard extends StatelessWidget {
+  const _CategoryCard({required this.report, required this.kind, required this.color});
+  final PeriodReport report;
+  final ReportKind kind;
+  final Color color;
 
-  Widget _trendCard(FinanceReport r, String locale) {
-    final maxV = r.trend.fold<double>(1, (m, t) => math.max(m, math.max(_d(t.income), _d(t.expense))));
-    return Card(child: Padding(padding: const EdgeInsets.all(14), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Text('Last 12 months', style: Theme.of(context).textTheme.titleMedium),
-      const SizedBox(height: 4),
-      Row(children: [
-        _legend(Colors.green.shade700, 'Income'), const SizedBox(width: 12), _legend(Colors.red.shade700, 'Expense'),
-      ]),
-      const SizedBox(height: 10),
-      SizedBox(height: 150, child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
-        for (var i = 0; i < r.trend.length; i++)
-          Expanded(child: Padding(padding: const EdgeInsets.symmetric(horizontal: 2), child: Column(mainAxisAlignment: MainAxisAlignment.end, children: [
-            Row(crossAxisAlignment: CrossAxisAlignment.end, mainAxisAlignment: MainAxisAlignment.center, children: [
-              Container(width: 6, height: math.max(2, 110 * _d(r.trend[i].income) / maxV), color: Colors.green.shade600),
-              const SizedBox(width: 2),
-              Container(width: 6, height: math.max(2, 110 * _d(r.trend[i].expense) / maxV), color: Colors.red.shade600),
-            ]),
-            const SizedBox(height: 4),
-            Text(i % 3 == 0 ? r.trend[i].label.split(' ').first : '', style: const TextStyle(fontSize: 9)),
-          ]))),
-      ])),
-      const SizedBox(height: 6),
-      Text('Exact totals are shown in the ledger; bars are scaled to the highest month.', style: Theme.of(context).textTheme.bodySmall),
-    ])));
-  }
-
-  Widget _legend(Color c, String label) => Row(mainAxisSize: MainAxisSize.min, children: [Container(width: 10, height: 10, color: c), const SizedBox(width: 4), Text(label, style: const TextStyle(fontSize: 12))]);
-
-  Widget _advancesCard(FinanceReport r, String locale) {
-    final rows = r.advances.where((x) => !_unfinalizedOnly || Money.parse(x.unfinalizedAmount).value > Money.zero.value).toList();
-    final total = _unfinalizedOnly ? r.advanceTotal : rows.fold(Money.zero, (s, x) => s + Money.parse(x.amount)).toApi();
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context).textTheme;
     return Card(
-      color: Colors.orange.shade50,
-      child: Padding(padding: const EdgeInsets.all(14), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
-          const Icon(Icons.warning_amber, color: Colors.orange),
-          const SizedBox(width: 8),
-          Expanded(child: Text('Advances on unfinalized moves', style: Theme.of(context).textTheme.titleMedium)),
-          Chip(label: Text('${r.advanceCustomers} customers')),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Text(kind == ReportKind.income ? 'Income by category' : 'Expenses by category', style: t.titleMedium),
+          const SizedBox(height: 8),
+          if (report.byCategory.isEmpty) Text('Nothing recorded in this period', style: t.bodySmall),
+          for (final c in report.byCategory)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                Row(children: [
+                  Expanded(child: Text('${c.label} · ${c.count} ${c.count == 1 ? 'entry' : 'entries'}', overflow: TextOverflow.ellipsis)),
+                  Text(c.total.format(), style: const TextStyle(fontWeight: FontWeight.w700)),
+                ]),
+                const SizedBox(height: 4),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(4),
+                  child: LinearProgressIndicator(value: c.share / 100, minHeight: 8, color: color, backgroundColor: color.withValues(alpha: 0.12)),
+                ),
+              ]),
+            ),
         ]),
-        const SizedBox(height: 4),
-        Text('Total awaiting finalization: ${Money.parse(r.advanceTotal).format(locale: locale)}', style: const TextStyle(fontWeight: FontWeight.bold)),
-        const SizedBox(height: 8),
-        Row(children: [
-          ChoiceChip(label: const Text('Unfinalized'), selected: _unfinalizedOnly, onSelected: (_) => setState(() => _unfinalizedOnly = true)),
-          const SizedBox(width: 8),
-          ChoiceChip(label: const Text('All advances'), selected: !_unfinalizedOnly, onSelected: (_) => setState(() => _unfinalizedOnly = false)),
-        ]),
-        const SizedBox(height: 6),
-        if (rows.isEmpty) const Padding(padding: EdgeInsets.all(8), child: Text('None — every advance is on a finalized move.'))
-        else for (final a in rows)
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            title: Text(a.name),
-            subtitle: Text([if (a.phone != null) a.phone!, if (a.jobs.isNotEmpty) a.jobs.join(', '), '${a.days} days outstanding'].join(' · ')),
-            trailing: Column(mainAxisAlignment: MainAxisAlignment.center, crossAxisAlignment: CrossAxisAlignment.end, children: [
-              Text(Money.parse(_unfinalizedOnly ? a.unfinalizedAmount! : a.amount!).format(locale: locale), style: const TextStyle(fontWeight: FontWeight.bold)),
-              if (!_unfinalizedOnly && Money.parse(a.unfinalizedAmount!).value > Money.zero.value) Text('${Money.parse(a.unfinalizedAmount!).format(locale: locale)} open', style: const TextStyle(fontSize: 11, color: Colors.orange)),
-            ]),
-          ),
-        if (rows.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 6), child: Text('Filtered total: ${Money.parse(total).format(locale: locale)}', style: Theme.of(context).textTheme.bodySmall)),
-      ])),
+      ),
     );
-  }
-
-  static double _d(String s) => Money.parse(s).value.toDouble();
-  static int _pct(String amount, String total) {
-    final t = _d(total);
-    return t == 0 ? 0 : ((_d(amount) / t) * 100).round();
-  }
-
-  static List<Color> _palette(int n) {
-    const base = [Color(0xFF1B5E20), Color(0xFF2E7D32), Color(0xFF66BB6A), Color(0xFFA5D6A7), Color(0xFFEF6C00), Color(0xFFF9A825), Color(0xFF6A1B9A), Color(0xFF3949AB), Color(0xFF00838F), Color(0xFF5D4037)];
-    return List.generate(n, (i) => base[i % base.length]);
   }
 }
 
-class _DonutPainter extends CustomPainter {
-  _DonutPainter({required this.groups, required this.colors});
-  final List<ReportGroup> groups;
-  final List<Color> colors;
+/// Bars for the last 14 days / 12 weeks / 12 months / 5 years. Tap a bar to open that period.
+class _SeriesCard extends StatelessWidget {
+  const _SeriesCard({required this.report, required this.granularity, required this.onSelect});
+  final PeriodReport report;
+  final Granularity granularity;
+  final ValueChanged<SeriesPoint> onSelect;
+
   @override
-  void paint(Canvas canvas, Size size) {
-    final total = groups.fold<double>(0, (s, g) => s + Money.parse(g.amount).value.toDouble());
-    if (total <= 0) return;
-    final rect = Offset.zero & size;
-    final paint = Paint()..style = PaintingStyle.stroke..strokeWidth = 24;
-    var start = -math.pi / 2;
-    for (var i = 0; i < groups.length; i++) {
-      final sweep = (Money.parse(groups[i].amount).value.toDouble() / total) * 2 * math.pi;
-      paint.color = colors[i];
-      canvas.drawArc(rect.deflate(14), start, sweep, false, paint);
-      start += sweep;
-    }
+  Widget build(BuildContext context) {
+    final brand = context.brand;
+    final t = Theme.of(context).textTheme;
+    double v(Money m) => double.parse(m.toApi()); // drawing only — never used for arithmetic
+    final maxV = report.series.fold<double>(0, (a, p) => [a, v(p.income), v(p.expense)].reduce((x, y) => x > y ? x : y));
+    final title = switch (granularity) { Granularity.day => 'Last 14 days', Granularity.week => 'Last 12 weeks', Granularity.month => 'Last 12 months', Granularity.year => 'Last 5 years' };
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 16, 12, 12),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Text(title, style: t.titleMedium),
+          const SizedBox(height: 4),
+          Wrap(spacing: 12, children: [
+            _Key(color: brand.income, text: 'Income'),
+            _Key(color: brand.expense, text: 'Expense'),
+            Text('tap a bar to open it', style: t.labelSmall),
+          ]),
+          const SizedBox(height: 12),
+          SizedBox(
+            height: 150,
+            child: Row(crossAxisAlignment: CrossAxisAlignment.end, children: [
+              for (final p in report.series)
+                Expanded(
+                  child: InkWell(
+                    key: Key('bar-${p.key}'),
+                    onTap: () => onSelect(p),
+                    child: Container(
+                      decoration: p.selected ? BoxDecoration(color: Theme.of(context).colorScheme.primary.withValues(alpha: 0.08), borderRadius: BorderRadius.circular(6)) : null,
+                      padding: const EdgeInsets.symmetric(horizontal: 1),
+                      child: Column(mainAxisAlignment: MainAxisAlignment.end, children: [
+                        Expanded(
+                          child: Row(crossAxisAlignment: CrossAxisAlignment.end, mainAxisAlignment: MainAxisAlignment.center, children: [
+                            Flexible(child: FractionallySizedBox(heightFactor: maxV == 0 ? 0 : (v(p.income) / maxV).clamp(0.0, 1.0), child: Container(color: brand.income))),
+                            const SizedBox(width: 1),
+                            Flexible(child: FractionallySizedBox(heightFactor: maxV == 0 ? 0 : (v(p.expense) / maxV).clamp(0.0, 1.0), child: Container(color: brand.expense))),
+                          ]),
+                        ),
+                        const SizedBox(height: 4),
+                        FittedBox(child: Text(p.short, style: TextStyle(fontSize: 10, fontWeight: p.selected ? FontWeight.w800 : FontWeight.w400))),
+                      ]),
+                    ),
+                  ),
+                ),
+            ]),
+          ),
+        ]),
+      ),
+    );
   }
+}
+
+class _Key extends StatelessWidget {
+  const _Key({required this.color, required this.text});
+  final Color color;
+  final String text;
   @override
-  bool shouldRepaint(covariant _DonutPainter old) => old.groups != groups;
+  Widget build(BuildContext context) => Row(mainAxisSize: MainAxisSize.min, children: [Container(width: 12, height: 12, color: color), const SizedBox(width: 4), Text(text)]);
 }

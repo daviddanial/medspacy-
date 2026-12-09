@@ -37,7 +37,15 @@ export async function buildDashboard(user: AuthUser, now = new Date()) {
       prisma.movingJob.count({ where: { status: 'COMPLETED', completedAt: { gte: todayR.start, lt: todayR.end } } }),
       prisma.movingJob.count({ where: { status: 'COMPLETED', completedAt: { gte: yestR.start, lt: yestR.end } } }),
       prisma.movingJob.findFirst({ where: { status: 'PENDING_APPROVAL' }, orderBy: { completedAt: 'asc' }, select: { completedAt: true } }),
-      prisma.movingJob.findMany({ where: { deletedAt: null, status: { in: statusesIn('IN_PROGRESS') } }, select: { id: true, vehicle: { select: { lastLocationAt: true } } } }),
+      prisma.movingJob.findMany({
+        where: { deletedAt: null, status: { in: statusesIn('IN_PROGRESS') } },
+        select: {
+          id: true, number: true, status: true, customer: { select: { fullName: true } },
+          vehicle: { select: { id: true, name: true, registrationNumber: true, lastLocationAt: true } },
+          assignments: { where: { role: 'DRIVER', status: { notIn: ['DECLINED', 'REMOVED'] } }, take: 1, select: { employee: { select: { fullName: true } } } },
+          trackingSessions: { orderBy: { startedAt: 'desc' }, take: 1, select: { status: true, endReason: true, endedAt: true, startedAt: true } },
+        },
+      }),
       prisma.$queryRaw<{ n: number }[]>`
         SELECT COUNT(*)::int AS n FROM moving_jobs j
         JOIN locations p ON p.id = j.pickup_location_id JOIN locations d ON d.id = j.destination_location_id
@@ -47,7 +55,21 @@ export async function buildDashboard(user: AuthUser, now = new Date()) {
 
   const buckets = Object.fromEntries(JOB_BUCKETS.map((b) => [b, 0])) as Record<JobBucket, number>;
   for (const row of byStatus) buckets[BUCKET_OF[row.status as JobStatus]] += row._count._all;
-  const withoutGps = inProgressJobs.filter((j) => !j.vehicle?.lastLocationAt || j.vehicle.lastLocationAt < liveSince).length;
+  const withoutGpsJobs = inProgressJobs.filter((j) => !j.vehicle?.lastLocationAt || j.vehicle.lastLocationAt < liveSince);
+  const withoutGps = withoutGpsJobs.length;
+  // Fix 11: WHY each running job has no live position, in words the office can act on.
+  const gpsProblems = withoutGpsJobs.map((j) => {
+    const sess = j.trackingSessions[0];
+    const reason = !j.vehicle ? 'NO_TRUCK' : !sess ? 'NOT_SHARING' : sess.status === 'ENDED' ? 'STOPPED' : j.vehicle.lastLocationAt ? 'NO_RECENT_POSITION' : 'NO_POSITION_YET';
+    return {
+      jobId: j.id, number: j.number, customer: j.customer.fullName, status: j.status,
+      vehicle: j.vehicle && { id: j.vehicle.id, name: j.vehicle.name, registrationNumber: j.vehicle.registrationNumber },
+      driver: j.assignments[0]?.employee.fullName ?? null,
+      reason, stopReason: sess?.status === 'ENDED' ? sess.endReason : null,
+      lastLocationAt: j.vehicle?.lastLocationAt ?? null,
+      minutesSincePosition: j.vehicle?.lastLocationAt ? Math.round((now.getTime() - j.vehicle.lastLocationAt.getTime()) / 60000) : null,
+    };
+  });
 
   const operations = {
     generatedAt: dualDate(now),
@@ -75,6 +97,7 @@ export async function buildDashboard(user: AuthUser, now = new Date()) {
     gps: {
       vehiclesLive: await prisma.vehicle.count({ where: { isActive: true, lastLocationAt: { gte: liveSince } } }),
       inProgressWithoutGps: withoutGps, // honest: jobs running but no fresh position from phone or tracker
+      withoutGpsJobs: gpsProblems, // Fix 11: one row per job with the reason
     },
   };
 

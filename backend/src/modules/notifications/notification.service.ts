@@ -3,6 +3,7 @@ import type { Tx } from '../../lib/prisma.js';
 
 /** Bilingual templates. Placeholders: {jobNumber}, {amount}, {customer}, {time}, {vehicle}. */
 const T: Partial<Record<NotificationType, { en: [string, string]; am: [string, string] }>> = {
+  AUTO_CLOSED: { en: ['Closed automatically', '{number}: {what} — the day passed'], am: ['በራሱ ተዘግቷል', '{number}: {what} — ቀኑ አልፏል'] },
   JOB_ASSIGNED: { en: ['New job assigned', 'You were assigned to {jobNumber}'], am: ['አዲስ ሥራ ተመድቧል', 'ለ{jobNumber} ተመድበዋል'] },
   JOB_STARTED: { en: ['Job started', '{jobNumber}: team is en route'], am: ['ሥራ ተጀምሯል', '{jobNumber}: ቡድኑ በመንገድ ላይ ነው'] },
   ARRIVED_AT_PICKUP: { en: ['Arrived at pickup', '{jobNumber}: team arrived at pickup'], am: ['መነሻ ደርሰዋል', '{jobNumber}: ቡድኑ መነሻ ቦታ ደርሷል'] },
