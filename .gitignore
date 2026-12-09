@@ -6,6 +6,8 @@
 *.key
 *.jks
 *.keystore
+key.properties
+!**/.env.example
 
 # Backend
 backend/node_modules/
@@ -24,6 +26,15 @@ app/android/local.properties
 app/android/key.properties
 app/**/*.iml
 app/.idea/
+app/assets/fonts/*.full.ttf
+app/ios/Pods/
+app/ios/.symlinks/
+app/ios/Flutter/ephemeral/
+*.apk
+*.aab
+
+# Generated web app
+deploy/web-app/current/
 
 # OS / editor
 .DS_Store

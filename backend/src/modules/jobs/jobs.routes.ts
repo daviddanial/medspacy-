@@ -9,8 +9,7 @@ import { completionBucket, COMPLETION_COLORS } from '../../lib/completion-color.
 import { JOB_STATUSES } from './job-state-machine.js';
 import { JOB_BUCKETS, statusesIn } from './job-buckets.js';
 import * as svc from './jobs.service.js';
-import { BadRequest, Conflict, NotFound } from '../../lib/errors.js';
-import { audit } from '../../lib/audit.js';
+import { vehicleAvailability, selectVehicleForJob } from './job-vehicles.service.js';
 
 export const jobsRouter = Router();
 const Uuid = z.string().uuid();
@@ -22,6 +21,7 @@ const ListQuery = z.object({
   q: z.string().max(100).optional(),
   driverId: Uuid.optional(),
   supervisorId: Uuid.optional(),
+  // Fix 01: the dashboard counters link here with exactly these filters.
   bucket: z.enum(JOB_BUCKETS).optional(),
   scheduledFrom: z.string().datetime().optional(),
   scheduledTo: z.string().datetime().optional(),
@@ -62,19 +62,14 @@ jobsRouter.get('/', requireAnyPermission(P.JOBS_READ_ALL, P.JOBS_READ_ASSIGNED),
       }),
       prisma.movingJob.count({ where }),
     ]);
-    const locs = await prisma.location.findMany({
-      where: { id: { in: items.flatMap((j) => [j.pickupLocationId, j.destinationLocationId]) } },
-    });
-    const locById = new Map(locs.map((l) => [l.id, l]));
+    // Fix 09: the list carries pickup + destination (the driver's cards showed empty addresses)
+    const locs = new Map((await prisma.location.findMany({ where: { id: { in: items.flatMap((j) => [j.pickupLocationId, j.destinationLocationId]) } } })).map((l) => [l.id, l]));
+    const place = (id: string) => {
+      const l = locs.get(id);
+      return l ? { addressText: l.addressText, landmark: l.landmark, latitude: l.latitude != null ? Number(l.latitude) : null, longitude: l.longitude != null ? Number(l.longitude) : null, floor: l.floor, hasElevator: l.hasElevator } : null;
+    };
     res.json({
-      items: items.map((j) => redactJob(req.user!, {
-        ...j,
-        pickup: locById.get(j.pickupLocationId),
-        destination: locById.get(j.destinationLocationId),
-        myAssignmentStatus: j.assignments.find((a) => a.employeeId === req.user!.employeeId)?.status ?? null,
-        title: `${j.number} — ${j.customer.fullName}`,
-        schedule: dualDate(j.scheduledStart),
-      })),
+      items: items.map((j) => redactJob(req.user!, { ...j, pickup: place(j.pickupLocationId), destination: place(j.destinationLocationId), title: `${j.number} — ${j.customer.fullName}`, schedule: dualDate(j.scheduledStart) })),
       page: q.page, pageSize: q.pageSize, total,
     });
   } catch (e) { next(e); }
@@ -126,27 +121,6 @@ jobsRouter.get('/completed', requireAnyPermission(P.JOBS_READ_ALL, P.JOBS_READ_A
     } catch (e) { next(e); }
   });
 
-/** Driver (or supervisor/packer) acknowledges an assigned job before field work starts. */
-jobsRouter.post('/:id/accept', requirePermission(P.JOBS_READ_ASSIGNED), validate({ params: z.object({ id: Uuid }) }), async (req, res, next) => {
-  try {
-    if (!req.user!.employeeId) throw BadRequest('NO_EMPLOYEE', 'This account is not linked to an employee');
-    const assignment = await prisma.jobAssignment.findUnique({
-      where: { jobId_employeeId: { jobId: req.params.id!, employeeId: req.user!.employeeId } },
-    });
-    if (!assignment) throw NotFound('Assignment');
-    const job = await prisma.movingJob.findUnique({ where: { id: req.params.id! }, select: { number: true } });
-    if (!job) throw NotFound('Job');
-    if (['DECLINED', 'REMOVED'].includes(assignment.status)) throw Conflict('ASSIGNMENT_CLOSED', `Assignment is ${assignment.status}`);
-    if (assignment.status !== 'CONFIRMED') {
-      await prisma.$transaction(async (tx) => {
-        await tx.jobAssignment.update({ where: { id: assignment.id }, data: { status: 'CONFIRMED' } });
-        await audit(tx, req, 'UPDATE', 'job_assignment', assignment.id, { status: assignment.status }, { status: 'CONFIRMED' });
-      });
-    }
-    res.json({ jobId: req.params.id!, jobNumber: job.number, assignmentStatus: 'CONFIRMED' });
-  } catch (e) { next(e); }
-});
-
 jobsRouter.get('/:id', validate({ params: z.object({ id: Uuid }) }), async (req, res, next) => {
   try {
     await assertJobAccess(req.user!, req.params.id!);
@@ -166,7 +140,6 @@ jobsRouter.get('/:id', validate({ params: z.object({ id: Uuid }) }), async (req,
       SELECT revenue::text, cash_received::text, advance_received::text, outstanding::text FROM v_job_financials WHERE job_id = ${job.id}::uuid`;
     res.json(redactJob(req.user!, {
       ...job, pickup, destination, schedule: dualDate(job.scheduledStart),
-      myAssignmentStatus: job.assignments.find((a) => a.employeeId === req.user!.employeeId)?.status ?? null,
       revenue: fin?.revenue, cashReceived: fin?.cash_received, advanceReceived: fin?.advance_received, outstanding: fin?.outstanding,
     }));
   } catch (e) { next(e); }
@@ -191,6 +164,23 @@ jobsRouter.put('/:id/vehicle', requirePermission(P.JOBS_ASSIGN),
   validate({ params: z.object({ id: Uuid }), body: z.object({ vehicleId: Uuid }) }),
   async (req, res, next) => {
     try { res.json(await svc.assignVehicle(req, req.params.id!, req.body.vehicleId)); } catch (e) { next(e); }
+  });
+
+// Fix 10 — a truck is always required. The dispatcher normally assigns it; if the
+// job still has none, the assigned driver can choose one of the free trucks.
+jobsRouter.get('/:id/available-vehicles', requireAnyPermission(P.JOBS_STATUS_UPDATE, P.JOBS_ASSIGN, P.JOBS_WRITE),
+  validate({ params: z.object({ id: Uuid }) }),
+  async (req, res, next) => {
+    try {
+      await assertJobAccess(req.user!, req.params.id!);
+      res.json(await prisma.$transaction((tx) => vehicleAvailability(tx, req.params.id!)));
+    } catch (e) { next(e); }
+  });
+
+jobsRouter.post('/:id/select-vehicle', requireAnyPermission(P.JOBS_STATUS_UPDATE, P.JOBS_ASSIGN, P.JOBS_WRITE),
+  validate({ params: z.object({ id: Uuid }), body: z.object({ vehicleId: Uuid }) }),
+  async (req, res, next) => {
+    try { res.json(await selectVehicleForJob(req, req.params.id!, req.body.vehicleId)); } catch (e) { next(e); }
   });
 
 jobsRouter.post('/:id/status', requireAnyPermission(P.JOBS_STATUS_UPDATE, P.JOBS_WRITE, P.JOBS_COMPLETE_APPROVE),

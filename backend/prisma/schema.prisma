@@ -101,18 +101,6 @@ enum JobStatus {
   CANCELLED
 }
 
-enum PinSource {
-  MAP_PIN
-  SEARCH_RESULT
-  DEVICE_GPS
-}
-
-enum CompletionReviewStatus {
-  PENDING
-  CONFIRMED
-  REJECTED
-}
-
 enum AssignmentRole {
   SUPERVISOR
   DRIVER
@@ -205,6 +193,39 @@ enum VehicleDocumentType {
   OTHER
 }
 
+/// Fix 07 — what a receipt photo / bank screenshot belongs to.
+enum ReceiptOwner {
+  PAYMENT
+  EXPENSE
+  SALARY_PAYMENT
+}
+
+enum CrewTask {
+  PACKING
+  LOADING
+  UNLOADING
+  UNPACKING
+  ASSEMBLY
+  OTHER
+}
+
+enum SlotPart {
+  MORNING
+  AFTERNOON
+}
+
+enum PinSource {
+  MAP_PIN // chosen by hand on the map
+  SEARCH_RESULT // picked from address search
+  DEVICE_GPS // "use my current location"
+}
+
+enum CompletionReviewStatus {
+  PENDING
+  CONFIRMED
+  REJECTED
+}
+
 enum GpsSource {
   PHONE
   DEVICE
@@ -254,6 +275,7 @@ enum NotificationType {
   PAYMENT_OVERDUE
   DAMAGE_REPORTED
   DAILY_SUMMARY
+  AUTO_CLOSED // Fix 08: a past day was closed automatically (cancelled / completed)
 }
 
 enum AttachmentKind {
@@ -481,13 +503,13 @@ model Location {
   city        String   @default("Addis Ababa")
   floor       Int? // 0 = ground
   hasElevator Boolean  @default(false) @map("has_elevator")
-  latitude    Decimal? @db.Decimal(9, 6)
+  latitude    Decimal? @db.Decimal(9, 6) // required by the API for new pickups/destinations (Fix 01)
   longitude   Decimal? @db.Decimal(9, 6)
-  landmark    String?  // "behind Edna Mall, blue gate"
+  landmark    String? // "behind Edna Mall, blue gate"
   pinSource   PinSource? @map("pin_source")
   pinAccuracyM Decimal? @map("pin_accuracy_m") @db.Decimal(8, 2)
   pinnedById  String?  @map("pinned_by_id") @db.Uuid
-  geofenceRadiusM Int  @default(300) @map("geofence_radius_m")
+  geofenceRadiusM Int  @default(300) @map("geofence_radius_m") // completion pin must fall inside this
   createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
 
   @@map("locations")
@@ -585,9 +607,13 @@ model Appointment {
   cancellationReason   String?           @map("cancellation_reason")
   rescheduleCount      Int               @default(0) @map("reschedule_count")
   reminderSentAt       DateTime?         @map("reminder_sent_at") @db.Timestamptz(6)
+  /// Fix 08: set when the day passed and the system closed it (AUTO_CANCELLED_NOT_STARTED).
+  autoClosedAt         DateTime?         @map("auto_closed_at") @db.Timestamptz(6)
+  autoCloseKind        String?           @map("auto_close_kind")
   notes                String?
   job                  MovingJob?
   payments             Payment[]
+  slotBookings         VehicleSlotBooking[]
   createdById          String            @map("created_by_id") @db.Uuid
   createdAt            DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt            DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
@@ -636,6 +662,10 @@ model MovingJob {
   customerFeedback      String?             @map("customer_feedback")
   cancelledAt           DateTime?           @map("cancelled_at") @db.Timestamptz(6)
   cancellationReason    String?             @map("cancellation_reason")
+  /// Fix 08: AUTO_CANCELLED_NOT_STARTED | AUTO_COMPLETED_DAY_PASSED | AUTO_CONFIRMED_DAY_PASSED
+  autoClosedAt          DateTime?           @map("auto_closed_at") @db.Timestamptz(6)
+  autoCloseKind         String?             @map("auto_close_kind")
+  autoCloseFromStatus   String?             @map("auto_close_from_status")
   actualDistanceKm      Decimal?            @map("actual_distance_km") @db.Decimal(8, 2) // from GPS track
   /// Optimistic concurrency for offline sync conflict detection.
   version               Int                 @default(1)
@@ -645,13 +675,14 @@ model MovingJob {
   allocations           PaymentAllocation[]
   expenses              Expense[]
   attachments           JobAttachment[]
-  completions           JobCompletion[]
   inventoryItems        InventoryItem[]
   materialMovements     StockMovement[]
   damageClaims          DamageClaim[]
   priceAdjustments      JobPriceAdjustment[]
   trackingSessions      GpsTrackingSession[]
   invoices              Invoice[]
+  completions           JobCompletion[]
+  taskLogs              JobTaskLog[]
   createdById           String              @map("created_by_id") @db.Uuid
   createdAt             DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt             DateTime            @updatedAt @map("updated_at") @db.Timestamptz(6)
@@ -719,33 +750,17 @@ model JobStatusHistory {
   @@map("job_status_history")
 }
 
-model JobAttachment {
-  id           String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  jobId        String         @map("job_id") @db.Uuid
-  job          MovingJob      @relation(fields: [jobId], references: [id], onDelete: Cascade)
-  kind         AttachmentKind
-  storageKey   String         @map("storage_key") // never a public URL; served via signed URL
-  mimeType     String         @map("mime_type")
-  sizeBytes    Int            @map("size_bytes")
-  sha256       String
-  latitude     Decimal?       @db.Decimal(9, 6)
-  longitude    Decimal?       @db.Decimal(9, 6)
-  takenAt      DateTime?      @map("taken_at") @db.Timestamptz(6)
-  uploadedById String         @map("uploaded_by_id") @db.Uuid
-  createdAt    DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
-
-  @@map("job_attachments")
-}
-
+/// Fix 01 — every completion attempt: what the driver submitted (pin, GPS fix, evidence) and how the
+/// dispatcher verified it. Append-only history; the latest PENDING row is the one under review.
 model JobCompletion {
   id                     String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   jobId                  String                 @map("job_id") @db.Uuid
   job                    MovingJob              @relation(fields: [jobId], references: [id])
   submittedById          String                 @map("submitted_by_id") @db.Uuid
-  submittedAt            DateTime               @map("submitted_at") @db.Timestamptz(6)
+  submittedAt            DateTime               @map("submitted_at") @db.Timestamptz(6) // device time, clamped
   pinLat                 Decimal                @map("pin_lat") @db.Decimal(9, 6)
   pinLng                 Decimal                @map("pin_lng") @db.Decimal(9, 6)
-  pinSource              String                 @map("pin_source")
+  pinSource              String                 @map("pin_source") // GPS_CONFIRMED | MANUAL_ADJUSTED
   gpsLat                 Decimal?               @map("gps_lat") @db.Decimal(9, 6)
   gpsLng                 Decimal?               @map("gps_lng") @db.Decimal(9, 6)
   gpsAccuracyM           Decimal?               @map("gps_accuracy_m") @db.Decimal(8, 2)
@@ -769,6 +784,24 @@ model JobCompletion {
   @@index([jobId, createdAt])
   @@index([status])
   @@map("job_completions")
+}
+
+model JobAttachment {
+  id           String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  jobId        String         @map("job_id") @db.Uuid
+  job          MovingJob      @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  kind         AttachmentKind
+  storageKey   String         @map("storage_key") // never a public URL; served via signed URL
+  mimeType     String         @map("mime_type")
+  sizeBytes    Int            @map("size_bytes")
+  sha256       String
+  latitude     Decimal?       @db.Decimal(9, 6)
+  longitude    Decimal?       @db.Decimal(9, 6)
+  takenAt      DateTime?      @map("taken_at") @db.Timestamptz(6)
+  uploadedById String         @map("uploaded_by_id") @db.Uuid
+  createdAt    DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("job_attachments")
 }
 
 model DamageClaim {
@@ -1094,11 +1127,117 @@ model Vehicle {
   fuelLogs           FuelLog[]
   maintenance        MaintenanceRecord[]
   maintenancePlans   MaintenancePlan[]
+  slotBookings       VehicleSlotBooking[]
+  blocks             VehicleBlock[]
   createdAt          DateTime            @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt          DateTime            @updatedAt @map("updated_at") @db.Timestamptz(6)
   deletedAt          DateTime?           @map("deleted_at") @db.Timestamptz(6)
 
   @@map("vehicles")
+}
+
+/// Fix 08 (C) — Telegram-style live location: a link anyone can open to follow ONE truck on a map
+/// until it expires or is stopped. Only the token's SHA-256 is stored; the page shows the truck and
+/// job number, never customer data.
+model LiveShare {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tokenHash    String    @unique @map("token_hash")
+  vehicleId    String    @map("vehicle_id") @db.Uuid
+  jobId        String?   @map("job_id") @db.Uuid
+  untilJobEnds Boolean   @default(false) @map("until_job_ends")
+  expiresAt    DateTime  @map("expires_at") @db.Timestamptz(6)
+  revokedAt    DateTime? @map("revoked_at") @db.Timestamptz(6)
+  createdById  String    @map("created_by_id") @db.Uuid
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  lastViewedAt DateTime? @map("last_viewed_at") @db.Timestamptz(6)
+  viewCount    Int       @default(0) @map("view_count")
+
+  @@index([vehicleId])
+  @@index([expiresAt])
+  @@map("live_shares")
+}
+
+/// Fix 07 — photos of receipts and bank-transfer screenshots for income, expenses and salaries.
+/// Several per entry; added after the entry is saved (adding evidence never changes the money).
+/// Removing hides it (removed_at) — the file is kept for the audit trail.
+model ReceiptImage {
+  id           String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ownerType    ReceiptOwner @map("owner_type")
+  ownerId      String       @map("owner_id") @db.Uuid
+  storageKey   String       @unique @map("storage_key")
+  mimeType     String       @map("mime_type")
+  sizeBytes    Int          @map("size_bytes")
+  sha256       String
+  uploadedById String       @map("uploaded_by_id") @db.Uuid
+  createdAt    DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  removedAt    DateTime?    @map("removed_at") @db.Timestamptz(6)
+  removedById  String?      @map("removed_by_id") @db.Uuid
+
+  @@index([ownerType, ownerId])
+  @@map("receipt_images")
+}
+
+/// Fix 05 (D) — OPTIONAL crew time stamps: "I started packing at 09:10". Never required by the job
+/// workflow. Immutable history: a wrong entry is voided and re-entered.
+model JobTaskLog {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  jobId        String    @map("job_id") @db.Uuid
+  job          MovingJob @relation(fields: [jobId], references: [id])
+  employeeId   String    @map("employee_id") @db.Uuid
+  task         CrewTask
+  startedAt    DateTime  @map("started_at") @db.Timestamptz(6)
+  endedAt      DateTime? @map("ended_at") @db.Timestamptz(6)
+  startSource  String    @map("start_source") // NOW (tapped) | MANUAL (time picked)
+  note         String?
+  latitude     Decimal?  @db.Decimal(9, 6)
+  longitude    Decimal?  @db.Decimal(9, 6)
+  recordedById String    @map("recorded_by_id") @db.Uuid
+  operationId  String    @unique @map("operation_id")
+  voidedAt     DateTime? @map("voided_at") @db.Timestamptz(6)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([jobId, startedAt])
+  @@index([employeeId, startedAt])
+  @@map("job_task_logs")
+}
+
+/// Fix 03 — one row per vehicle × day × half-day reserved by a booking. The partial UNIQUE index
+/// (vehicle_id, service_date, part) WHERE released_at IS NULL (migration 0004) makes double-booking
+/// impossible even with two dispatchers clicking at the same time. Rows are released, never deleted.
+model VehicleSlotBooking {
+  id            String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  vehicleId     String       @map("vehicle_id") @db.Uuid
+  vehicle       Vehicle      @relation(fields: [vehicleId], references: [id])
+  serviceDate   DateTime     @map("service_date") @db.Date // Addis-local calendar date
+  part          SlotPart
+  appointmentId String       @map("appointment_id") @db.Uuid
+  appointment   Appointment  @relation(fields: [appointmentId], references: [id])
+  jobId         String?      @map("job_id") @db.Uuid // set when the appointment becomes a job
+  bookedById    String       @map("booked_by_id") @db.Uuid
+  createdAt     DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  releasedAt    DateTime?    @map("released_at") @db.Timestamptz(6)
+  releaseReason String?      @map("release_reason") // CANCELLED | RESCHEDULED | VEHICLE_CHANGED
+
+  @@index([serviceDate, part])
+  @@index([appointmentId])
+  @@map("vehicle_slot_bookings")
+}
+
+/// Fix 03 — vehicle not available (maintenance, Bolo inspection, no driver). Reduces capacity on the calendar.
+model VehicleBlock {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  vehicleId   String    @map("vehicle_id") @db.Uuid
+  vehicle     Vehicle   @relation(fields: [vehicleId], references: [id])
+  fromDate    DateTime  @map("from_date") @db.Date
+  toDate      DateTime  @map("to_date") @db.Date
+  part        SlotPart? // null = whole day
+  reason      String
+  createdById String    @map("created_by_id") @db.Uuid
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  removedAt   DateTime? @map("removed_at") @db.Timestamptz(6)
+
+  @@index([vehicleId, fromDate])
+  @@map("vehicle_blocks")
 }
 
 /// Driver <-> vehicle custody history (who had the truck when).
@@ -1213,6 +1352,9 @@ model GpsTrackingSession {
   intervalSec Int                   @default(15) @map("interval_sec")
   distanceKm  Decimal?              @map("distance_km") @db.Decimal(8, 2)
   consentAt   DateTime              @map("consent_at") @db.Timestamptz(6) // driver acknowledged tracking notice
+  // Fix 11: the phone uploads points with this token (sha256 stored), not with whoever is logged in
+  uploadTokenHash      String?   @unique @map("upload_token_hash")
+  uploadTokenExpiresAt DateTime? @map("upload_token_expires_at") @db.Timestamptz(6)
 
   @@index([vehicleId, startedAt])
   @@map("gps_tracking_sessions")

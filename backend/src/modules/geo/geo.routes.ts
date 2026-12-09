@@ -7,9 +7,12 @@ import { P } from '../../middleware/permissions.js';
 import { AppError } from '../../lib/errors.js';
 import { NominatimGeocoder, type Geocoder } from './geocoder.js';
 
-let geocoder: Geocoder | null = process.env.GEOCODER_URL
-  ? new NominatimGeocoder({ baseUrl: process.env.GEOCODER_URL, userAgent: process.env.GEOCODER_USER_AGENT ?? 'logistics-ops-server', countryCodes: process.env.GEOCODER_COUNTRIES ?? 'et' })
-  : null;
+// Fix 08: ON by default (v1.7 left it off unless GEOCODER_URL was set → "search doesn't work").
+// Default = the public OpenStreetMap Nominatim (free; max 1 request/second, cached here 24 h, needs a
+// real contact in GEOCODER_USER_AGENT). Set GEOCODER_URL to your own instance, or GEOCODER_DISABLED=true.
+let geocoder: Geocoder | null = process.env.GEOCODER_DISABLED === 'true' || process.env.NODE_ENV === 'test'
+  ? null
+  : new NominatimGeocoder({ baseUrl: process.env.GEOCODER_URL ?? 'https://nominatim.openstreetmap.org', userAgent: process.env.GEOCODER_USER_AGENT ?? 'logistics-ops-server', countryCodes: process.env.GEOCODER_COUNTRIES ?? 'et' });
 export const setGeocoder = (g: Geocoder | null) => { geocoder = g; }; // tests / other providers
 
 export const geoRouter = Router();

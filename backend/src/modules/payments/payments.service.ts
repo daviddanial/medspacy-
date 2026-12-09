@@ -55,6 +55,11 @@ export async function recordPayment(req: Request, input: RecordPaymentInput) {
       throw Conflict('OVERPAYMENT', `Payment exceeds balance. Outstanding is ${toMoneyString(total.minus(money(paid?.paid ?? 0)))} ETB`);
     }
 
+    // Fix 07: "Full payment" means the job is paid in full after this payment.
+    if (input.type === 'FINAL' && after.lt(total)) {
+      throw BadRequest('FINAL_NOT_FULL', `A full payment must clear the balance. Outstanding is ${toMoneyString(total.minus(money(paid?.paid ?? 0)))} ETB — use Partial for less`);
+    }
+
     const payment = await tx.payment.create({
       data: {
         customerId, jobId, appointmentId: input.appointmentId ?? null,

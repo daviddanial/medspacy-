@@ -15,7 +15,7 @@ const CANCELLABLE: JobStatus[] = ['BOOKED', 'CONFIRMED', 'ASSIGNED', 'TEAM_EN_RO
 
 const BASE: Record<JobStatus, JobStatus[]> = {
   BOOKED: ['CONFIRMED'],
-  CONFIRMED: ['ASSIGNED'],
+  CONFIRMED: ['ASSIGNED', 'TEAM_EN_ROUTE'], // Fix 09: an assigned driver can start a confirmed job (no truck set yet)
   ASSIGNED: ['TEAM_EN_ROUTE', 'CONFIRMED'],
   TEAM_EN_ROUTE: ['ARRIVED_AT_PICKUP'],
   ARRIVED_AT_PICKUP: ['PACKING', 'LOADING'], // packing is optional

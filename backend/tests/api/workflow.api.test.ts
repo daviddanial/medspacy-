@@ -28,7 +28,7 @@ describe('critical workflow', () => {
   it('creates an appointment from an Ethiopian date and returns the matching Gregorian date', async () => {
     const r = await request(app).post('/api/v1/appointments').set(as(w.tokens.admin)).send({
       customerId, when: { ethiopian: { year: 2030, month: 1, day: 1 }, localTime: '08:00' }, // Meskerem 1, 2030
-      pickup: { addressText: 'Bole, Woreda 03', floor: 3 }, destination: { addressText: 'CMC' }, estimatedPrice: '20000', acknowledgeWarnings: true,
+      pickup: { addressText: 'Bole, Woreda 03', floor: 3, latitude: 8.9957, longitude: 38.7896, pinSource: 'MAP_PIN' }, destination: { addressText: 'CMC', latitude: 9.0216, longitude: 38.8423, pinSource: 'MAP_PIN' }, estimatedPrice: '20000', acknowledgeWarnings: true,
     });
     expect(r.status).toBe(201);
     expect(r.body.schedule.gregorian).toBe('2037-09-11');
@@ -77,11 +77,16 @@ describe('critical workflow', () => {
     expect(forbidden.status).toBe(403);
   });
 
-  it('walks the field status flow; completion goes to PENDING_APPROVAL', async () => {
-    for (const s of ['TEAM_EN_ROUTE', 'ARRIVED_AT_PICKUP', 'PACKING', 'LOADING', 'IN_TRANSIT', 'ARRIVED_AT_DESTINATION', 'UNLOADING', 'COMPLETED']) {
+  it('walks the field status flow; "Finish job" with a map pin goes to PENDING_APPROVAL', async () => {
+    for (const s of ['TEAM_EN_ROUTE', 'ARRIVED_AT_PICKUP', 'PACKING', 'LOADING', 'IN_TRANSIT', 'ARRIVED_AT_DESTINATION', 'UNLOADING']) {
       const r = await request(app).post(`/api/v1/jobs/${jobId}/status`).set(as(w.tokens.driver)).send({ toStatus: s, occurredAt: new Date().toISOString(), operationId: randomUUID(), latitude: 9.03, longitude: 38.74 });
       expect(r.status, `${s}: ${JSON.stringify(r.body)}`).toBe(200);
     }
+    const now = new Date().toISOString();
+    const fin = await request(app).post(`/api/v1/jobs/${jobId}/completion`).set(as(w.tokens.driver))
+      .send({ operationId: randomUUID(), occurredAt: now, pin: { lat: 9.0217, lng: 38.8424, source: 'GPS_CONFIRMED' }, gpsFix: { lat: 9.0217, lng: 38.8424, accuracyM: 8, recordedAt: now }, recipientName: 'Abebe' });
+    expect(fin.status, JSON.stringify(fin.body)).toBe(201);
+    expect(fin.body.completion.flags).toEqual([]);
     const d = await request(app).get(`/api/v1/jobs/${jobId}`).set(as(w.tokens.admin));
     expect(d.body.status).toBe('PENDING_APPROVAL');
   });
@@ -109,16 +114,13 @@ describe('critical workflow', () => {
     expect(fuel.body.status).toBe('APPROVED');
   });
 
-  it('driver cannot approve; admin approves completion and job appears in completed works (RED/today)', async () => {
-    // A driver re-sending COMPLETED is a no-op: the job stays PENDING_APPROVAL.
-    const resend = await request(app).post(`/api/v1/jobs/${jobId}/status`).set(as(w.tokens.driver)).send({ toStatus: 'COMPLETED', occurredAt: new Date().toISOString(), operationId: randomUUID() });
-    expect(resend.status).toBe(200);
-    expect(resend.body.job.status).toBe('PENDING_APPROVAL');
-    // A supervisor (field role without approval permission) cannot approve either.
-    const sup = await request(app).get(`/api/v1/jobs/${jobId}`).set(as(w.tokens.supervisor));
-    expect(sup.body.status).toBe('PENDING_APPROVAL');
-    const ok = await request(app).post(`/api/v1/jobs/${jobId}/status`).set(as(w.tokens.admin)).send({ toStatus: 'COMPLETED', occurredAt: new Date().toISOString(), operationId: randomUUID() });
-    expect(ok.status).toBe(200);
+  it('driver cannot confirm; admin confirms by map match and job appears in completed works (RED/today)', async () => {
+    const deny = await request(app).post(`/api/v1/jobs/${jobId}/completion/confirm`).set(as(w.tokens.driver)).send({ method: 'MAP_LOCATION_MATCH', operationId: randomUUID() });
+    expect(deny.status).toBe(403);
+    const sup = await request(app).post(`/api/v1/jobs/${jobId}/completion/confirm`).set(as(w.tokens.supervisor)).send({ method: 'MAP_LOCATION_MATCH', operationId: randomUUID() });
+    expect(sup.status).toBe(403);
+    const ok = await request(app).post(`/api/v1/jobs/${jobId}/completion/confirm`).set(as(w.tokens.admin)).send({ method: 'MAP_LOCATION_MATCH', operationId: randomUUID() });
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200);
     const c = await request(app).get('/api/v1/jobs/completed').set(as(w.tokens.admin));
     const item = c.body.groups.flatMap((g: { items: unknown[] }) => g.items).find((j: { id: string }) => j.id === jobId);
     expect(item.colorBucket).toBe('TODAY');
@@ -132,10 +134,11 @@ describe('critical workflow', () => {
     expect(Number(pnl.body.grossRevenue)).toBeGreaterThanOrEqual(20000);
     expect(Number(pnl.body.bonuses)).toBeGreaterThanOrEqual(300);
     expect(Number(pnl.body.fuel)).toBeGreaterThanOrEqual(2000);
-    const dash = await request(app).get('/api/v1/dashboard/admin').set(as(w.tokens.admin));
+    const dash = await request(app).get('/api/v1/dashboard').set(as(w.tokens.admin));
     expect(dash.status).toBe(200);
-    expect(dash.body.cards.completedMoves.today).toBeGreaterThanOrEqual(1);
-    const denied = await request(app).get('/api/v1/dashboard/admin').set(as(w.tokens.driver));
+    expect(dash.body.operations.completedMoves.today.count).toBeGreaterThanOrEqual(1);
+    expect(dash.body.finance.profitLoss).toBeTruthy();
+    const denied = await request(app).get('/api/v1/dashboard').set(as(w.tokens.driver));
     expect(denied.status).toBe(403);
   });
 });

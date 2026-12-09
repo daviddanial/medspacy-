@@ -35,6 +35,7 @@ export const EVIDENCE_FLAGS = [
   'STALE_GPS_FIX', // fix older than 10 min at submission time
   'MOCK_LOCATION', // Android reported a mocked location
   'LEGACY_SUBMISSION', // finished under the old flow (before Fix 01) — no evidence was captured
+  'STEPS_SKIPPED', // Fix 09: driver pressed "Finish job" before "Arrived at destination"
 ] as const;
 export type EvidenceFlag = (typeof EVIDENCE_FLAGS)[number];
 

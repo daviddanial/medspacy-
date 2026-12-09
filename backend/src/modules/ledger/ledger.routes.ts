@@ -1,108 +1,103 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { Prisma } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
 import { validate } from '../../middleware/validate.js';
-import { requireAnyPermission, can } from '../../middleware/rbac.js';
+import { requireAnyPermission } from '../../middleware/rbac.js';
 import { P } from '../../middleware/permissions.js';
-import { addisMonthRange, addisToday, dualDate } from '../../lib/business-time.js';
-import { money, toMoneyString } from '../../lib/money.js';
-
-export const ledgerRouter = Router();
+import { addisMonthRange } from '../../lib/business-time.js';
+import { money, toMoneyString, Decimal } from '../../lib/money.js';
 
 /**
- * One read model over the two existing money tables:
- *  - income  = approved customer payments (cash received, not revenue)
- *  - expense = approved expense ledger rows
- * There is deliberately no separate ledger table: payments and expenses remain the source of truth.
+ * Fix 05 (C) — server side of the Ledger screen. CASH view of one Gregorian month:
+ *   income  = customer payments received (refunds negative)
+ *   expense = approved, non-reversed expenses by expense date
+ *           + salary payments by payment date (Fix 07: salaries are cash out too)
+ * Profit lives in the P&L report, never here.
+ * Fix 07: every row says how many receipt photos it has and what it is (ownerType + id) so the app
+ * can add photos; expenses can be filtered by scope (daily / monthly / salary).
  */
-const Query = z.object({
-  from: z.string().datetime().optional(),
-  to: z.string().datetime().optional(),
-  finalization: z.enum(['ALL', 'FINALIZED', 'UNFINALIZED']).default('ALL'),
-  limit: z.coerce.number().int().min(1).max(500).default(200),
+export const ledgerRouter = Router();
+const Month = z.object({ year: z.coerce.number().int().min(2000).max(2200), month: z.coerce.number().int().min(1).max(12) });
+const guard = requireAnyPermission(P.FINANCE_REPORTS_READ, P.DASHBOARD_FINANCE);
+const pad = (n: number) => String(n).padStart(2, '0');
+const addisDay = (d: Date) => new Date(d.getTime() + 3 * 3600_000).toISOString().slice(0, 10);
+
+async function receiptCounts(ownerType: 'PAYMENT' | 'EXPENSE' | 'SALARY_PAYMENT', ids: string[]) {
+  if (!ids.length) return new Map<string, number>();
+  const rows = await prisma.receiptImage.groupBy({ by: ['ownerId'], where: { ownerType, ownerId: { in: ids }, removedAt: null }, _count: { _all: true } });
+  return new Map(rows.map((r) => [r.ownerId, r._count._all]));
+}
+
+ledgerRouter.get('/month', guard, validate({ query: Month }), async (req, res, next) => {
+  try {
+    const { year, month } = req.query as unknown as z.infer<typeof Month>;
+    const { start, end } = addisMonthRange(year, month);
+    const next_ = month === 12 ? `${year + 1}-01-01` : `${year}-${pad(month + 1)}-01`;
+    const [inc] = await prisma.$queryRaw<{ total: string; n: number }[]>`
+      SELECT COALESCE(SUM(CASE WHEN type = 'REFUND' THEN -amount ELSE amount END), 0)::text AS total, COUNT(*)::int AS n
+      FROM payments WHERE status = 'APPROVED' AND received_at >= ${start} AND received_at < ${end}`;
+    const [exp] = await prisma.$queryRaw<{ total: string; n: number }[]>`
+      SELECT COALESCE(SUM(amount), 0)::text AS total, COUNT(*)::int AS n FROM v_expenses_effective
+      WHERE expense_date >= ${`${year}-${pad(month)}-01`}::date AND expense_date < ${next_}::date`;
+    const [sal] = await prisma.$queryRaw<{ total: string; n: number }[]>`
+      SELECT COALESCE(SUM(amount), 0)::text AS total, COUNT(*)::int AS n FROM salary_payments WHERE paid_at >= ${start} AND paid_at < ${end}`;
+    const cashIn = money(inc!.total), cashOut = money(exp!.total).plus(money(sal!.total));
+    res.json({ year, month, cashIn: toMoneyString(cashIn), cashOut: toMoneyString(cashOut), net: toMoneyString(cashIn.minus(cashOut)), incomeCount: inc!.n, expenseCount: exp!.n + sal!.n, salariesPaid: toMoneyString(money(sal!.total)) });
+  } catch (e) { next(e); }
 });
 
-ledgerRouter.get('/', requireAnyPermission(P.FINANCE_REPORTS_READ, P.PAYMENTS_READ, P.EXPENSES_READ_ALL), validate({ query: Query }), async (req, res, next) => {
+ledgerRouter.get('/entries', guard, validate({ query: Month.extend({ kind: z.enum(['income', 'expense']), scope: z.enum(['daily', 'monthly', 'salary']).optional() }) }), async (req, res, next) => {
   try {
-    const q = req.query as unknown as z.infer<typeof Query>;
-    let start: Date;
-    let end: Date;
-    if (q.from || q.to) {
-      start = q.from ? new Date(q.from) : new Date(0);
-      end = q.to ? new Date(q.to) : new Date();
-    } else {
-      const today = addisToday();
-      const r = addisMonthRange(today.year, today.month);
-      start = r.start;
-      end = r.end;
+    const { year, month, kind, scope } = req.query as unknown as z.infer<typeof Month> & { kind: 'income' | 'expense'; scope?: 'daily' | 'monthly' | 'salary' };
+    const { start, end } = addisMonthRange(year, month);
+    if (kind === 'income') {
+      const rows = await prisma.payment.findMany({
+        where: { status: { in: ['APPROVED', 'VOIDED'] }, receivedAt: { gte: start, lt: end } },
+        include: { customer: { select: { fullName: true } }, job: { select: { number: true } }, appointment: { select: { number: true } } },
+        orderBy: { receivedAt: 'desc' }, take: 500,
+      });
+      const photos = await receiptCounts('PAYMENT', rows.map((p) => p.id));
+      return res.json(rows.map((p) => ({
+        id: p.id, kind: 'income', ownerType: 'PAYMENT', scope: null, title: p.customer.fullName, date: addisDay(p.receivedAt),
+        amount: toMoneyString(p.type === 'REFUND' ? money(p.amount).negated() : money(p.amount)), jobNumber: p.job?.number ?? p.appointment?.number ?? null,
+        type: p.type, method: p.method, note: p.status === 'VOIDED' ? 'reversed' : p.notes, finalized: p.status === 'APPROVED', receipts: photos.get(p.id) ?? 0,
+      })));
     }
-
-    const [payments, expenses] = await Promise.all([
-      prisma.payment.findMany({
-        where: { status: 'APPROVED', receivedAt: { gte: start, lt: end } },
-        orderBy: { receivedAt: 'desc' },
-        take: q.limit,
-        include: {
-          customer: { select: { id: true, fullName: true, primaryPhone: true } },
-          job: { select: { id: true, number: true, status: true, completionApprovedAt: true } },
-          appointment: { select: { id: true, number: true, status: true } },
+    const out: { sortKey: string; row: Record<string, unknown> }[] = [];
+    if (scope !== 'salary') {
+      const rows = await prisma.expense.findMany({
+        where: {
+          expenseDate: { gte: new Date(`${year}-${pad(month)}-01`), lt: new Date(month === 12 ? `${year + 1}-01-01` : `${year}-${pad(month + 1)}-01`) },
+          status: { in: ['APPROVED', 'PENDING'] }, reversalOfId: null,
+          ...(scope ? { scope: scope === 'daily' ? 'DAILY' : 'MONTHLY' } : {}),
         },
-      }),
-      prisma.expense.findMany({
-        where: { status: 'APPROVED', expenseDate: { gte: start, lt: end } },
-        orderBy: { expenseDate: 'desc' },
-        take: q.limit,
-        include: {
-          category: { select: { code: true, nameEn: true, nameAm: true, scope: true, kind: true } },
-          job: { select: { id: true, number: true } },
-        },
-      }),
-    ]);
-
-    const income = payments
-      .map((p) => {
-        const finalized = p.job?.status === 'COMPLETED' && p.job.completionApprovedAt != null;
-        return {
-          id: p.id, kind: 'INCOME' as const, date: p.receivedAt, amount: toMoneyString(p.amount),
-          type: p.type, method: p.method, reference: p.transactionRef, status: p.status,
-          customerName: p.customer.fullName, customerPhone: p.customer.primaryPhone,
-          jobId: p.job?.id ?? null, jobNumber: p.job?.number ?? p.appointment?.number ?? null,
-          jobStatus: p.job?.status ?? p.appointment?.status ?? null, finalized,
-          notes: p.notes, canReverse: can(req.user!, P.PAYMENTS_REVERSE),
-        };
-      })
-      .filter((p) => q.finalization === 'ALL' || (q.finalization === 'FINALIZED' ? p.finalized : !p.finalized));
-
-    const expense = expenses.map((e) => ({
-      id: e.id, kind: 'EXPENSE' as const, date: e.expenseDate, amount: toMoneyString(e.amount),
-      categoryCode: e.category.code, categoryName: e.category.nameEn, categoryNameAm: e.category.nameAm,
-      scope: e.category.scope, expenseKind: e.category.kind, status: e.status,
-      jobId: e.job?.id ?? null, jobNumber: e.job?.number ?? null,
-      vendor: e.vendor, description: e.description, receiptNumber: e.receiptNumber,
-      canVoid: can(req.user!, P.EXPENSES_APPROVE),
-    }));
-
-    const incomeTotal = income.reduce((sum, p) => sum.plus(money(p.amount)), money(0));
-    const expenseTotal = expense.reduce((sum, e) => sum.plus(money(e.amount)), money(0));
-    const advancesUnfinalized = payments
-      .filter((p) => (p.type === 'ADVANCE' || p.type === 'PARTIAL') && !(p.job?.status === 'COMPLETED' && p.job.completionApprovedAt != null))
-      .reduce((sum, p) => sum.plus(money(p.amount)), money(0));
-
-    res.json({
-      range: { from: start.toISOString(), to: end.toISOString(), label: dualDate(start) },
-      summary: {
-        income: toMoneyString(incomeTotal), expense: toMoneyString(expenseTotal), net: toMoneyString(incomeTotal.minus(expenseTotal)),
-        incomeCount: income.length, expenseCount: expense.length,
-        advancesUnfinalized: toMoneyString(advancesUnfinalized),
-      },
-      capabilities: {
-        canRecordIncome: can(req.user!, P.PAYMENTS_RECORD),
-        canRecordExpense: can(req.user!, P.EXPENSES_RECORD_ANY),
-        canReversePayment: can(req.user!, P.PAYMENTS_REVERSE),
-        canVoidExpense: can(req.user!, P.EXPENSES_APPROVE),
-      },
-      income,
-      expenses: expense,
-    });
+        include: { category: { select: { nameEn: true, code: true } }, job: { select: { number: true } } },
+        orderBy: { expenseDate: 'desc' }, take: 500,
+      });
+      const photos = await receiptCounts('EXPENSE', rows.map((e) => e.id));
+      for (const e of rows) {
+        out.push({ sortKey: e.expenseDate.toISOString(), row: {
+          id: e.id, kind: 'expense', ownerType: 'EXPENSE', scope: e.scope, categoryCode: e.category.code, title: e.category.nameEn, date: e.expenseDate.toISOString().slice(0, 10),
+          amount: toMoneyString(new Decimal(e.amount.toString())), jobNumber: e.job?.number ?? null, type: null, method: e.paymentMethod,
+          note: e.status === 'PENDING' ? `awaiting approval${e.description ? ` · ${e.description}` : ''}` : e.description, finalized: e.status === 'APPROVED', receipts: photos.get(e.id) ?? 0,
+        } });
+      }
+    }
+    if (!scope || scope === 'salary' || scope === 'monthly') {
+      const sal = await prisma.$queryRaw<{ id: string; paid_at: Date; amount: string; method: string; reference: string | null; full_name: string; period: string }[]>(Prisma.sql`
+        SELECT sp.id::text, sp.paid_at, sp.amount::text, sp.method::text, sp.reference, e.full_name, (sr.period_year || '-' || lpad(sr.period_month::text, 2, '0')) AS period
+        FROM salary_payments sp JOIN salary_records sr ON sr.id = sp.salary_record_id JOIN employees e ON e.id = sr.employee_id
+        WHERE sp.paid_at >= ${start} AND sp.paid_at < ${end} ORDER BY sp.paid_at DESC LIMIT 500`);
+      const photos = await receiptCounts('SALARY_PAYMENT', sal.map((s) => s.id));
+      for (const s of sal) {
+        out.push({ sortKey: s.paid_at.toISOString(), row: {
+          id: s.id, kind: 'expense', ownerType: 'SALARY_PAYMENT', scope: 'SALARY', categoryCode: 'SALARY', title: `Salary · ${s.full_name}`, date: addisDay(s.paid_at),
+          amount: toMoneyString(money(s.amount)), jobNumber: null, type: null, method: s.method, note: `for ${s.period}${s.reference ? ` · ${s.reference}` : ''}`, finalized: true, receipts: photos.get(s.id) ?? 0,
+        } });
+      }
+    }
+    out.sort((a, b) => b.sortKey.localeCompare(a.sortKey));
+    res.json(out.map((x) => x.row));
   } catch (e) { next(e); }
 });

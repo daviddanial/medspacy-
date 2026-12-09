@@ -16,7 +16,10 @@ class RestJobRepository implements JobRepository {
   @override
   Future<List<MovingJob>> myJobs() async {
     try {
-      final r = await _dio.get<Map<String, dynamic>>('/jobs', queryParameters: {'pageSize': 50});
+      // Fix 13: the list is sorted oldest first, so "the first 50" hid every NEW job once a driver had
+      // done 50 jobs. Ask from two weeks ago (past days close themselves — Fix 08) and up to 100.
+      final from = DateTime.now().toUtc().subtract(const Duration(days: 14));
+      final r = await _dio.get<Map<String, dynamic>>('/jobs', queryParameters: {'pageSize': 100, 'scheduledFrom': from.toIso8601String()});
       return (r.data!['items'] as List).cast<Map<String, dynamic>>().map(_toEntity).toList();
     } catch (e) {
       throw mapDioError(e);
@@ -98,12 +101,12 @@ class RestJobRepository implements JobRepository {
         final e = (a['employee'] as Map).cast<String, dynamic>();
         return CrewMember(employeeId: e['id'] as String? ?? '', name: e['fullName'] as String? ?? '', role: a['role'] as String, phone: e['phone'] as String?);
       }).toList(),
+      vehicleId: (j['vehicleId'] as String?) ?? (vehicle?['id'] as String?),
       vehicleLabel: vehicle == null ? null : '${vehicle['registrationNumber']} · ${vehicle['name']}',
       agreedPrice: j['agreedPrice'] == null ? null : Money.parse('${j['agreedPrice']}'),
       outstanding: j['outstanding'] == null ? null : Money.parse('${j['outstanding']}'),
       completedAt: j['completedAt'] == null ? null : DateTime.parse(j['completedAt'] as String),
       version: (j['version'] as int?) ?? 1,
-      myAssignmentStatus: j['myAssignmentStatus'] as String?,
     );
   }
 }

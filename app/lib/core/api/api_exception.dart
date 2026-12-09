@@ -5,6 +5,11 @@ import 'package:dio/dio.dart';
 sealed class AppFailure implements Exception {
   const AppFailure(this.message);
   final String message;
+
+  /// Fix 05: `Text('$e')` used to print "Instance of 'FIa'" in release builds. A failure is always
+  /// shown as its human message — and screens should use FriendlyError, not raw text.
+  @override
+  String toString() => message;
 }
 
 class NetworkFailure extends AppFailure {
@@ -30,11 +35,24 @@ class ValidationFailure extends AppFailure {
   final Map<String, dynamic>? fields;
 }
 
+/// A record that does not exist (or that this user may not see).
+class NotFoundFailure extends AppFailure {
+  const NotFoundFailure([super.message = 'Not found. It may have been removed.']);
+}
+
+/// Fix 05: the app called an endpoint the server does not have — the server is older than the app.
+/// (Seen in v1.6: the Ledger called /ledger/* on a server without Fix 02's endpoints → raw 404.)
+class ServerUpdateNeededFailure extends AppFailure {
+  const ServerUpdateNeededFailure([this.path]) : super('This screen needs the latest server update (v1.7). Please ask your administrator to update the server.');
+  final String? path;
+}
+
 class ServerFailure extends AppFailure {
   const ServerFailure([super.message = 'Something went wrong. Please try again.']);
 }
 
 AppFailure mapDioError(Object e) {
+  if (e is AppFailure) return e;
   if (e is! DioException) return const ServerFailure();
   if (e.type == DioExceptionType.connectionError || e.type == DioExceptionType.connectionTimeout || e.type == DioExceptionType.receiveTimeout) {
     return const NetworkFailure();
@@ -47,6 +65,10 @@ AppFailure mapDioError(Object e) {
   return switch (status) {
     401 => const UnauthorizedFailure(),
     403 => const ForbiddenFailure(),
+    // Our API always answers JSON. A 404 without our error body (Express's HTML "Cannot GET") or with
+    // ROUTE_NOT_FOUND means the endpoint itself is missing on this server.
+    404 when err == null || code == 'ROUTE_NOT_FOUND' => ServerUpdateNeededFailure(e.requestOptions.path),
+    404 => NotFoundFailure(msg),
     409 => ConflictFailure(code, msg, details: err?['details']),
     422 || 400 => ValidationFailure(msg, fields: (err?['details'] as Map?)?.cast<String, dynamic>()),
     _ => const ServerFailure(),

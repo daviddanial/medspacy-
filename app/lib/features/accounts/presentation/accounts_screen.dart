@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/api/api_exception.dart';
 import '../../../core/backend/providers.dart';
+import '../../../core/widgets/friendly_error.dart';
 
 class AccountRow {
   const AccountRow({required this.id, required this.username, required this.fullName, required this.phone, required this.roleCode, required this.isActive});
@@ -61,7 +62,7 @@ class AccountsScreen extends ConsumerWidget {
         onRefresh: () => ref.refresh(accountsProvider.future),
         child: rows.when(
           loading: () => const Center(child: CircularProgressIndicator()),
-          error: (e, _) => ListView(children: [Padding(padding: const EdgeInsets.all(24), child: Text('$e'))]),
+          error: (e, _) => ListView(children: [Padding(padding: const EdgeInsets.all(24), child: FriendlyError(e, onRetry: () => ref.invalidate(accountsProvider)))]),
           data: (list) => ListView.separated(
             padding: const EdgeInsets.fromLTRB(12, 12, 12, 96),
             itemCount: list.length,

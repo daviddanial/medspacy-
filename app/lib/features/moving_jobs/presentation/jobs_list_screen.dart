@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/backend/providers.dart';
 import '../../../core/widgets/dual_date_text.dart';
 import '../domain/moving_job.dart';
+import '../../../core/widgets/friendly_error.dart';
 
 final _jobsListProvider = FutureProvider.autoDispose.family<List<MovingJob>, String>((ref, key) {
   final filters = Uri.splitQueryString(key);
@@ -26,7 +27,7 @@ class JobsListScreen extends ConsumerWidget {
         onRefresh: () => ref.refresh(_jobsListProvider(key).future),
         child: jobs.when(
           loading: () => const Center(child: CircularProgressIndicator()),
-          error: (e, _) => ListView(children: [Padding(padding: const EdgeInsets.all(24), child: Text('$e'))]),
+          error: (e, _) => ListView(children: [FriendlyError(e, onRetry: () => ref.invalidate(_jobsListProvider(key)))]),
           data: (list) => list.isEmpty
               ? ListView(children: const [Padding(padding: EdgeInsets.all(24), child: Text('No jobs.'))])
               : ListView.separated(

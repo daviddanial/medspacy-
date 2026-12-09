@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 import { validate } from '../../middleware/validate.js';
 import { requirePermission } from '../../middleware/rbac.js';
@@ -37,6 +38,24 @@ gpsRouter.get('/vehicles/:id/history', requirePermission(P.GPS_HISTORY_READ),
     try {
       const [year, month, day] = String(req.query.date).split('-').map(Number) as [number, number, number];
       res.json(await gps.vehicleHistory(req.params.id!, { year, month, day }));
+    } catch (e) { next(e); }
+  });
+
+/**
+ * Fix 11 — POST /api/v1/gps/track   Authorization: Tracking <uploadToken>   { points: [...] }
+ * The driver's phone sends the truck's position with the GPS session's own token, NOT with the
+ * logged-in user's token. So the position keeps arriving after the driver logs out or when another
+ * person logs in on the same phone, and it can never be written as someone else. The token works
+ * only for its own session and stops when the job ends.
+ */
+export const gpsTrackRouter = Router();
+gpsTrackRouter.post('/', rateLimit({ windowMs: 60_000, limit: 60 }),
+  validate({ body: z.object({ points: z.array(Point).min(1).max(500) }) }),
+  async (req, res, next) => {
+    try {
+      const m = /^Tracking ([A-Za-z0-9_-]{40,64})$/.exec(req.header('authorization') ?? '');
+      if (!m) throw new AppError(401, 'TRACKING_TOKEN_INVALID', 'Location sharing has ended for this job');
+      res.json(await gps.ingestWithUploadToken(m[1]!, req.body.points));
     } catch (e) { next(e); }
   });
 
